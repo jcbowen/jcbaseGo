@@ -147,6 +147,58 @@ func TestProcessIDEncryptionSignedIntegers(t *testing.T) {
 	}
 }
 
+// TestProcessZeroIDAsEmpty 验证 WithZeroIDAsEmpty 两态行为。
+//
+// 业务背景：merchant 员工列表无角色的任职行 role_id=0，默认策略下被加密为
+// EncryptID(0) 常量密文（truthy），前端编辑弹窗 `row.role_id || ''` 不生效，
+// n-select 无匹配 option 直接显示密文原值。开启开关后 0 输出空字符串，
+// 与「ID 字段恒为 string」契约一致；默认关闭保持原行为（iMe 等存量项目零影响）。
+func TestProcessZeroIDAsEmpty(t *testing.T) {
+	encrypt := func(v uint64) string { return fmt.Sprintf("enc_%d", v) }
+	isID := func(k string) bool { return k == "role_id" || k == "id" }
+
+	// 默认关闭：0 仍走 EncryptID（向后兼容）
+	off := Process(map[string]interface{}{
+		"role_id": int32(0),
+		"id":      uint64(0),
+	}, WithEncryptID(encrypt), WithIDField(isID))
+	offData, ok := off.(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected map, got %T", off)
+	}
+	if offData["role_id"] != "enc_0" || offData["id"] != "enc_0" {
+		t.Errorf("默认关闭时 0 应照常加密: role_id=%v id=%v, want enc_0", offData["role_id"], offData["id"])
+	}
+
+	// 开启：0 输出空字符串（uint64 与有符号整型两分支均生效），非 0 不受影响
+	on := Process(map[string]interface{}{
+		"role_id": int32(0),
+		"id":      uint64(0),
+		"other":   int32(7),
+	}, WithEncryptID(encrypt), WithIDField(isID), WithZeroIDAsEmpty(true))
+	onData, ok := on.(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected map, got %T", on)
+	}
+	if onData["role_id"] != "" {
+		t.Errorf("开启后 role_id(int32 0) = %v(%T), want 空字符串", onData["role_id"], onData["role_id"])
+	}
+	if onData["id"] != "" {
+		t.Errorf("开启后 id(uint64 0) = %v(%T), want 空字符串", onData["id"], onData["id"])
+	}
+	if onData["other"] != int32(7) {
+		t.Errorf("other = %v, want 7（非 0 值不受开关影响且非 ID 字段不加密）", onData["other"])
+	}
+
+	// 开启 + 显式 enabled=false：等价默认关闭
+	explicit := Process(map[string]interface{}{"role_id": int32(0)},
+		WithEncryptID(encrypt), WithIDField(isID), WithZeroIDAsEmpty(false))
+	explicitData := explicit.(map[string]interface{})
+	if explicitData["role_id"] != "enc_0" {
+		t.Errorf("显式关闭时 role_id = %v, want enc_0", explicitData["role_id"])
+	}
+}
+
 // TestProcessIDEncryptionFloat64 验证 json 往返产生的 float64 整数 ID 被加密。
 //
 // 业务场景：handler 常把 model 行 json.Marshal→Unmarshal 展开成 map 再追加字段，

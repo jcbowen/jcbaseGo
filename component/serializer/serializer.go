@@ -41,6 +41,12 @@ type Options struct {
 	SkipField func(reflect.StructField) bool
 	// MaxDepth 可选：递归处理的最大深度，小于等于 0 时使用默认值 32
 	MaxDepth int
+	// ZeroIDAsEmpty 可选：整型 ID 字段值为 0 时不加密，输出空字符串 ""。
+	// 默认关闭（0 与其他非负整数一样走 EncryptID，输出常量密文）。
+	// 适用语义：0 表示「无引用」而非实体 ID 的业务（可选外键、未绑定角色等），
+	// 前端按「ID 字段恒为 string」契约处理，空串原样回传由入参层置 0 闭环。
+	// 依赖 EncryptID(0) 常量密文做「按 0 过滤」等场景的项目不应开启。
+	ZeroIDAsEmpty bool
 	// LegacyMode 可选：使用旧版 json.Marshal/Unmarshal 路径处理结构体与切片，
 	// 保持与重构前一致的输出行为。
 	LegacyMode bool
@@ -52,6 +58,24 @@ func (o *Options) maxDepth() int {
 		return defaultMaxDepth
 	}
 	return o.MaxDepth
+}
+
+// encryptIDValue 对已识别为整型 ID 的值执行加密输出。
+// ZeroIDAsEmpty 开启时 0 值输出空字符串（0 表示「无引用」而非实体 ID 的业务语义），
+// 关闭时与其他非负整数一致走 EncryptID。
+//
+// 前置条件：调用方已确认 EncryptID 非 nil（两处调用分支均已判空）。
+//
+// 参数:
+//   - id: 已识别的整型 ID 值（uint64 表示）
+//
+// 返回值:
+//   - interface{}: 空字符串 ""（0 值且开关开启）或 EncryptID 加密结果
+func (o *Options) encryptIDValue(id uint64) interface{} {
+	if id == 0 && o.ZeroIDAsEmpty {
+		return ""
+	}
+	return o.EncryptID(id)
 }
 
 // Option 函数式选项类型。
@@ -88,6 +112,17 @@ func WithSkipField(fn func(reflect.StructField) bool) Option {
 //   - depth: 最大递归深度，小于等于 0 时使用默认值 32。
 func WithMaxDepth(depth int) Option {
 	return func(o *Options) { o.MaxDepth = depth }
+}
+
+// WithZeroIDAsEmpty 控制 ID 字段 0 值输出策略。
+//
+// 开启后，整型 ID 字段值为 0 时不调用 EncryptID，直接输出空字符串 ""；
+// 关闭（默认）时保持原行为，0 与其他非负整数一样加密输出。
+//
+// 参数:
+//   - enabled: 是否开启 0 值输出空字符串
+func WithZeroIDAsEmpty(enabled bool) Option {
+	return func(o *Options) { o.ZeroIDAsEmpty = enabled }
 }
 
 // WithLegacyMode 注入旧版序列化模式。
@@ -505,7 +540,7 @@ func processValueRecursive(key string, val interface{}, o *Options, depth int, s
 	switch v := val.(type) {
 	case uint64:
 		if o.EncryptID != nil && o.IsIDField != nil && o.IsIDField(key) {
-			return o.EncryptID(v)
+			return o.encryptIDValue(v)
 		}
 		return v
 	case []interface{}:
@@ -522,7 +557,7 @@ func processValueRecursive(key string, val interface{}, o *Options, depth int, s
 		// 负数不属于合法 ID，保持原值输出不加密。
 		if o.EncryptID != nil && o.IsIDField != nil && o.IsIDField(key) {
 			if id, ok := integerIDValue(val); ok {
-				return o.EncryptID(id)
+				return o.encryptIDValue(id)
 			}
 		}
 

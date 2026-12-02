@@ -29,6 +29,7 @@ Serializer 组件解决 API 响应数据的统一后处理问题，业务策略�
 | `WithSkipField(fn)` | 注入字段跳过判定（如跳过匿名嵌入的 orm base model） |
 | `WithMaxDepth(depth)` | 递归最大深度，<= 0 时用默认值 32 |
 | `WithLegacyMode(enabled)` | 开启旧版序列化行为，用于向后兼容 |
+| `WithZeroIDAsEmpty(enabled)` | ID 字段整型值为 0 时不加密、输出空字符串 `""`；默认关闭（0 照常加密），适用于「0=无引用」语义的业务 |
 
 ### 转换规则
 
@@ -38,6 +39,8 @@ Serializer 组件解决 API 响应数据的统一后处理问题，业务策略�
 - uint64 及 uint64 命名类型（如 `utils.EncryptedID`）在 `IsIDField` 命中时统一走 `EncryptID`；
   有符号整型（int32 主键等）仅加密非负值；json 往返产生的 float64 整数值（`Marshal→Unmarshal`
   展开场景，非负且 ≤ 2^53）同样识别，避免 ID 明文漏出
+- `WithZeroIDAsEmpty(true)` 时，上述 ID 字段值为 0 输出空字符串 `""` 而非常量密文；
+  前端原样回传空串由入参解密层置 0 闭环
 
 ### 安全机制
 
