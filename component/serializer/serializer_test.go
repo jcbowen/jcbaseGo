@@ -150,7 +150,7 @@ func TestProcessIDEncryptionSignedIntegers(t *testing.T) {
 // TestProcessZeroIDAsEmpty 验证 WithZeroIDAsEmpty 两态行为。
 //
 // 业务背景：merchant 员工列表无角色的任职行 role_id=0，默认策略下被加密为
-// EncryptID(0) 常量密文（truthy），前端编辑弹窗 `row.role_id || ''` 不生效，
+// EncryptID(0) 常量密文（truthy），前端编辑弹窗 `row.role_id || ”` 不生效，
 // n-select 无匹配 option 直接显示密文原值。开启开关后 0 输出空字符串，
 // 与「ID 字段恒为 string」契约一致；默认关闭保持原行为（iMe 等存量项目零影响）。
 func TestProcessZeroIDAsEmpty(t *testing.T) {
