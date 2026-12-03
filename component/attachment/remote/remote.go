@@ -19,7 +19,8 @@ const (
 	TypeFTP  = "ftp"  // FTP存储类型
 	TypeSFTP = "sftp" // SFTP存储类型
 	TypeCOS  = "cos"  // 腾讯云COS存储类型
-	TypeOSS  = "oss"  // 阿里云OSS存储类型
+	TypeOSS   = "oss"   // 阿里云OSS存储类型
+	TypeQiniu = "qiniu" // 七牛云kodo存储类型
 )
 
 // Error 定义了统一的错误类型
@@ -309,6 +310,16 @@ func NewClient(storageType string, config interface{}, args ...ssh.HostKeyCallba
 			return nil, errors.New("invalid config for OSS")
 		}
 		c, err := NewOSSClient(ossConfig)
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
+	case TypeQiniu:
+		qiniuConfig, ok := config.(QiniuConfig)
+		if !ok {
+			return nil, errors.New("invalid config for Qiniu")
+		}
+		c, err := NewQiniuClient(qiniuConfig)
 		if err != nil {
 			return nil, err
 		}

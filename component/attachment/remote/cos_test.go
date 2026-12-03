@@ -280,6 +280,121 @@ func TestCOSClient_NewCOSClient_MissingURLAndRegion(t *testing.T) {
 	}
 }
 
+// TestCOSClient_Interfaces 验证 COSClient 实现了预签名下载、元信息读取与流式下载接口。
+func TestCOSClient_Interfaces(t *testing.T) {
+	client := newTestCOSClient(t)
+	defer func() { _ = client.Close() }()
+
+	if _, ok := interface{}(client).(PresignDownloader); !ok {
+		t.Fatalf("COSClient does not implement PresignDownloader")
+	}
+	if _, ok := interface{}(client).(ObjectMetaReader); !ok {
+		t.Fatalf("COSClient does not implement ObjectMetaReader")
+	}
+	if _, ok := interface{}(client).(StreamDownloader); !ok {
+		t.Fatalf("COSClient does not implement StreamDownloader")
+	}
+}
+
+// TestCOSClient_PresignGet 验证 COSClient 能够生成预签名下载 URL，且覆盖响应头的参数参与签名。
+func TestCOSClient_PresignGet(t *testing.T) {
+	client := newTestCOSClient(t)
+	defer func() { _ = client.Close() }()
+
+	url, headers, err := client.PresignGet(context.Background(), "releases/pkg.zip", &PresignDownloadOptions{
+		Expires:                    60 * time.Minute,
+		ResponseContentDisposition: "attachment;filename=pkg.zip",
+		ResponseContentType:        "application/octet-stream",
+		ResponseCacheControl:       "max-age=600",
+	})
+	if err != nil {
+		t.Fatalf("PresignGet() error = %v", err)
+	}
+
+	// URL 应基于桶域名并包含对象路径
+	if !strings.HasPrefix(url, "https://test-bucket-1250000000.cos.ap-guangzhou.myqcloud.com/") {
+		t.Errorf("PresignGet() url = %q, want bucket url prefixed", url)
+	}
+	if !strings.Contains(url, "releases/pkg.zip") {
+		t.Errorf("PresignGet() url does not contain object key")
+	}
+
+	// 覆盖响应头的查询参数应参与签名
+	if !strings.Contains(url, "response-content-disposition=") {
+		t.Errorf("PresignGet() url does not contain response-content-disposition")
+	}
+	if !strings.Contains(url, "response-content-type=") {
+		t.Errorf("PresignGet() url does not contain response-content-type")
+	}
+	if !strings.Contains(url, "response-cache-control=") {
+		t.Errorf("PresignGet() url does not contain response-cache-control")
+	}
+
+	// URL 应携带签名信息
+	if !strings.Contains(url, "q-signature=") {
+		t.Errorf("PresignGet() url does not contain signature")
+	}
+
+	// 签名全部在 URL 中，headers 应为空 map 而非 nil
+	if headers == nil {
+		t.Errorf("PresignGet() headers is nil")
+	}
+	if len(headers) != 0 {
+		t.Errorf("PresignGet() headers = %v, want empty", headers)
+	}
+}
+
+// TestCOSClient_PresignGet_ContextCanceled 验证上下文取消时 PresignGet 返回错误。
+func TestCOSClient_PresignGet_ContextCanceled(t *testing.T) {
+	client := newTestCOSClient(t)
+	defer func() { _ = client.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _, err := client.PresignGet(ctx, "releases/pkg.zip", nil)
+	if err == nil {
+		t.Fatalf("PresignGet() expected error when context canceled, got nil")
+	}
+	if !strings.Contains(err.Error(), "context canceled") {
+		t.Errorf("PresignGet() error = %v, want context canceled", err)
+	}
+}
+
+// TestCOSClient_HeadObjectMeta_ContextCanceled 验证上下文取消时 HeadObjectMeta 返回错误而非发起请求。
+func TestCOSClient_HeadObjectMeta_ContextCanceled(t *testing.T) {
+	client := newTestCOSClient(t)
+	defer func() { _ = client.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	meta, err := client.HeadObjectMeta(ctx, "releases/pkg.zip")
+	if err == nil {
+		t.Fatalf("HeadObjectMeta() expected error when context canceled, got nil")
+	}
+	if meta != nil {
+		t.Errorf("HeadObjectMeta() meta = %v, want nil when error occurred", meta)
+	}
+}
+
+// TestCOSClient_OpenDownload_ContextCanceled 验证上下文取消时 OpenDownload 返回错误而非发起请求。
+func TestCOSClient_OpenDownload_ContextCanceled(t *testing.T) {
+	client := newTestCOSClient(t)
+	defer func() { _ = client.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	reader, err := client.OpenDownload(ctx, "releases/pkg.zip", nil)
+	if err == nil {
+		t.Fatalf("OpenDownload() expected error when context canceled, got nil")
+	}
+	if reader != nil {
+		t.Errorf("OpenDownload() reader = %v, want nil when error occurred", reader)
+	}
+}
+
 // TestCOSClient_ContextCanceled 验证上下文取消时 Upload/Download/Delete/List 均返回错误。
 func TestCOSClient_ContextCanceled(t *testing.T) {
 	client := newTestCOSClient(t)

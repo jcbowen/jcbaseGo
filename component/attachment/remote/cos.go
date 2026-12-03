@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -218,8 +219,7 @@ func (c *COSClient) Exists(ctx context.Context, remotePath string) (bool, error)
 	}
 
 	// 404 表示对象确实不存在，属于正常的判定结果而非错误
-	var respErr *cos.ErrorResponse
-	if errors.As(err, &respErr) && respErr.Response != nil && respErr.Response.StatusCode == http.StatusNotFound {
+	if isCOSNotFound(err) {
 		return false, nil
 	}
 
@@ -332,4 +332,175 @@ func cosSignHeaderKey(key string) string {
 		return textproto.CanonicalMIMEHeaderKey(key)
 	}
 	return textproto.CanonicalMIMEHeaderKey("x-cos-meta-" + key)
+}
+
+// PresignGet 生成用于下载指定对象的预签名 URL，客户端需使用 GET 方法请求该 URL。
+// 覆盖响应头的参数（response-content-disposition 等）会作为查询参数参与 COS 签名。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象在存储桶中的路径（Key）
+//   - opts *PresignDownloadOptions: 下载选项，nil 时表示使用默认选项（默认有效期 10 分钟）
+//
+// 返回值：
+//   - string: 预签名 URL
+//   - map[string]string: 使用该 URL 发起请求时需要携带的请求头，签名全部在 URL 中，恒返回空 map
+//   - error: 生成过程中出现的错误
+//
+// 使用示例：
+//
+//	url, headers, err := client.PresignGet(ctx, "releases/pkg.zip", &PresignDownloadOptions{
+//		Expires:                    60 * time.Minute,
+//		ResponseContentDisposition: "attachment;filename=pkg.zip",
+//	})
+func (c *COSClient) PresignGet(ctx context.Context, remotePath string, opts *PresignDownloadOptions) (string, map[string]string, error) {
+	select {
+	case <-ctx.Done():
+		return "", nil, &Error{Op: "PresignGet", Err: ctx.Err()}
+	default:
+	}
+
+	expires := defaultPresignExpires
+	query := url.Values{}
+	presignOpt := &cos.PresignedURLOptions{Query: &query, Header: &http.Header{}}
+
+	if opts != nil {
+		if opts.Expires > 0 {
+			expires = opts.Expires
+		}
+		if opts.ResponseContentDisposition != "" {
+			query.Set("response-content-disposition", opts.ResponseContentDisposition)
+		}
+		if opts.ResponseContentType != "" {
+			query.Set("response-content-type", opts.ResponseContentType)
+		}
+		if opts.ResponseCacheControl != "" {
+			query.Set("response-cache-control", opts.ResponseCacheControl)
+		}
+	}
+
+	presignedURL, err := c.client.Object.GetPresignedURL2(ctx, http.MethodGet, remotePath, expires, presignOpt)
+	if err != nil {
+		return "", nil, &Error{Op: "PresignGet", Err: err}
+	}
+
+	// 签名全部通过 URL 查询参数承载，无额外请求头
+	return presignedURL.String(), map[string]string{}, nil
+}
+
+// HeadObjectMeta 读取指定对象的元信息，不下载对象内容。
+// 底层使用 HEAD Object，自定义元数据（x-cos-meta-xxx）去除前缀后放入 Metadata。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象在存储桶中的路径（Key）
+//
+// 返回值：
+//   - *ObjectMeta: 对象元信息；Metadata 一定非 nil
+//   - error: 对象不存在时返回包装了 ErrObjectNotFound 的错误；其它异常返回请求错误
+//
+// 使用示例：
+//
+//	meta, err := client.HeadObjectMeta(ctx, "releases/pkg.zip")
+//	if errors.Is(err, ErrObjectNotFound) { /* 对象不存在 */ }
+//	sha256 := meta.Metadata["sha256"]
+func (c *COSClient) HeadObjectMeta(ctx context.Context, remotePath string) (*ObjectMeta, error) {
+	select {
+	case <-ctx.Done():
+		return nil, &Error{Op: "HeadObjectMeta", Err: ctx.Err()}
+	default:
+	}
+
+	resp, err := c.client.Object.Head(ctx, remotePath, nil)
+	if err != nil {
+		if isCOSNotFound(err) {
+			return nil, &Error{Op: "HeadObjectMeta", Err: fmt.Errorf("%w: %s", ErrObjectNotFound, remotePath)}
+		}
+		return nil, &Error{Op: "HeadObjectMeta", Err: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	meta := &ObjectMeta{
+		Metadata: make(map[string]string),
+	}
+	for key, values := range resp.Header {
+		lower := strings.ToLower(key)
+		if len(values) == 0 {
+			continue
+		}
+		switch {
+		case lower == "content-length":
+			if size, parseErr := strconv.ParseInt(values[0], 10, 64); parseErr == nil {
+				meta.Size = size
+			}
+		case lower == "content-type":
+			meta.ContentType = values[0]
+		case lower == "last-modified":
+			if t, parseErr := http.ParseTime(values[0]); parseErr == nil {
+				meta.LastModified = t
+			}
+		case lower == "etag":
+			meta.ETag = values[0]
+		case strings.HasPrefix(lower, "x-cos-meta-"):
+			meta.Metadata[strings.TrimPrefix(lower, "x-cos-meta-")] = values[0]
+		}
+	}
+
+	return meta, nil
+}
+
+// OpenDownload 打开指定对象的下载流，不在内存中缓存完整对象。
+// 底层使用 GET Object，返回的 io.ReadCloser 由调用方负责关闭。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象在存储桶中的路径（Key）
+//   - opts *OpenDownloadOptions: 下载选项，nil 时表示下载完整对象；设置 Range 时只读取指定范围
+//
+// 返回值：
+//   - io.ReadCloser: 流式读取器；读取阶段的错误会在 Read 时返回
+//   - error: 建立下载流失败时返回错误；对象不存在时返回包装了 ErrObjectNotFound 的错误
+//
+// 使用示例：
+//
+//	reader, err := client.OpenDownload(ctx, "releases/pkg.zip", nil)
+//	if err != nil { return err }
+//	defer reader.Close()
+//	_, _ = io.Copy(file, reader)
+func (c *COSClient) OpenDownload(ctx context.Context, remotePath string, opts *OpenDownloadOptions) (io.ReadCloser, error) {
+	select {
+	case <-ctx.Done():
+		return nil, &Error{Op: "OpenDownload", Err: ctx.Err()}
+	default:
+	}
+
+	opt := &cos.ObjectGetOptions{XOptionHeader: &http.Header{}}
+	if opts != nil && opts.Range != "" {
+		opt.Range = opts.Range
+	}
+
+	resp, err := c.client.Object.Get(ctx, remotePath, opt)
+	if err != nil {
+		if isCOSNotFound(err) {
+			return nil, &Error{Op: "OpenDownload", Err: fmt.Errorf("%w: %s", ErrObjectNotFound, remotePath)}
+		}
+		return nil, &Error{Op: "OpenDownload", Err: err}
+	}
+	if resp.Body == nil {
+		return nil, &Error{Op: "OpenDownload", Err: errors.New("COS 返回空响应体")}
+	}
+
+	return resp.Body, nil
+}
+
+// isCOSNotFound 判断错误是否为 COS 返回的 404（对象不存在）。
+//
+// 参数：
+//   - err error: Head / Get 等对象接口返回的错误
+//
+// 返回值：
+//   - bool: 对象不存在返回 true；权限不足、网络异常等其它错误返回 false
+func isCOSNotFound(err error) bool {
+	var respErr *cos.ErrorResponse
+	return errors.As(err, &respErr) && respErr.Response != nil && respErr.Response.StatusCode == http.StatusNotFound
 }

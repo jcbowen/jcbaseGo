@@ -574,6 +574,101 @@ func (a *Attachment) ObjectExists(ctx context.Context, remotePath string) (bool,
 	return exister.Exists(ctx, remotePath)
 }
 
+// GetPresignDownloadURL 生成用于下载指定对象的预签名 URL，客户端直接 GET 该 URL 即可下载，
+// 无需服务端中转文件数据。oss、cos 与 qiniu 支持该能力。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象在存储中的相对路径（Key）
+//   - opts *remote.PresignDownloadOptions: 下载选项，nil 时表示使用默认选项
+//
+// 返回值：
+//   - string: 预签名下载 URL
+//   - map[string]string: 请求该 URL 时需携带的请求头；oss 为已签名请求头（需原样携带），
+//     cos 与 qiniu 签名全部在 URL 中，返回空 map
+//   - error: 存储类型不支持（remote.ErrPresignNotSupported）或生成过程出错时返回错误
+//
+// 使用示例：
+//
+//	url, headers, err := att.GetPresignDownloadURL(ctx, "releases/pkg.zip", &remote.PresignDownloadOptions{
+//		Expires:                    30 * time.Minute,
+//		ResponseContentDisposition: "attachment;filename=pkg.zip",
+//	})
+func (a *Attachment) GetPresignDownloadURL(ctx context.Context, remotePath string, opts *remote.PresignDownloadOptions) (string, map[string]string, error) {
+	client, err := a.getRemoteClient()
+	if err != nil {
+		return "", nil, err
+	}
+
+	downloader, ok := client.(remote.PresignDownloader)
+	if !ok {
+		return "", nil, remote.ErrPresignNotSupported
+	}
+
+	return downloader.PresignGet(ctx, remotePath, opts)
+}
+
+// HeadObjectMeta 读取指定对象在远端存储中的元信息，不下载对象内容。
+// oss、cos 与 qiniu 支持该能力。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象在存储中的相对路径（Key）
+//
+// 返回值：
+//   - *remote.ObjectMeta: 对象元信息（大小、Content-Type、ETag、最后修改时间与自定义元数据）
+//   - error: 对象不存在时返回包装了 remote.ErrObjectNotFound 的错误；存储类型不支持或请求异常时返回错误
+//
+// 使用示例：
+//
+//	meta, err := att.HeadObjectMeta(ctx, "images/2026/08/xxx.png")
+//	if errors.Is(err, remote.ErrObjectNotFound) { /* 对象不存在 */ }
+func (a *Attachment) HeadObjectMeta(ctx context.Context, remotePath string) (*remote.ObjectMeta, error) {
+	client, err := a.getRemoteClient()
+	if err != nil {
+		return nil, err
+	}
+
+	reader, ok := client.(remote.ObjectMetaReader)
+	if !ok {
+		return nil, remote.ErrPresignNotSupported
+	}
+
+	return reader.HeadObjectMeta(ctx, remotePath)
+}
+
+// OpenDownload 打开指定对象的下载流，适合大文件边读边处理的场景（如分块校验哈希）。
+// oss、cos 与 qiniu 支持该能力，返回的 io.ReadCloser 由调用方负责关闭。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象在存储中的相对路径（Key）
+//   - opts *remote.OpenDownloadOptions: 下载选项，nil 时表示下载完整对象；设置 Range 时只读取指定范围
+//
+// 返回值：
+//   - io.ReadCloser: 流式读取器；读取过程中的错误会在 Read 时返回
+//   - error: 对象不存在时返回包装了 remote.ErrObjectNotFound 的错误；存储类型不支持或请求异常时返回错误
+//
+// 使用示例：
+//
+//	reader, err := att.OpenDownload(ctx, "releases/pkg.zip", nil)
+//	if err != nil { return err }
+//	defer reader.Close()
+//	_, _ = io.Copy(file, reader)
+func (a *Attachment) OpenDownload(ctx context.Context, remotePath string, opts *remote.OpenDownloadOptions) (io.ReadCloser, error) {
+	client, err := a.getRemoteClient()
+	if err != nil {
+		return nil, err
+	}
+
+	downloader, ok := client.(remote.StreamDownloader)
+	if !ok {
+		return nil, remote.ErrPresignNotSupported
+	}
+
+	return downloader.OpenDownload(ctx, remotePath, opts)
+}
+
 // getRemoteClient 获取远程存储客户端实例（懒加载 + 实例级缓存）。
 // - 首次调用时根据 StorageType 与 RemoteConfig 创建对应客户端并缓存到 Attachment 实例中
 // - 后续调用若缓存存在且 RemoteConfig 未变化，则直接复用缓存实例
@@ -614,6 +709,12 @@ func (a *Attachment) getRemoteClient() (remote.Client, error) {
 			return nil, fmt.Errorf("cos 远程配置类型错误，当前类型为 %T", a.RemoteConfig)
 		}
 		client, err = remote.NewClient(remote.TypeCOS, remote.COSConfig(config))
+	case remote.TypeQiniu:
+		config, ok := a.RemoteConfig.(jcbaseGo.QiniuStruct)
+		if !ok {
+			return nil, fmt.Errorf("qiniu 远程配置类型错误，当前类型为 %T", a.RemoteConfig)
+		}
+		client, err = remote.NewClient(remote.TypeQiniu, remote.QiniuConfig(config))
 	case remote.TypeFTP:
 		config, ok := a.RemoteConfig.(jcbaseGo.FTPStruct)
 		if !ok {

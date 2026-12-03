@@ -12,10 +12,12 @@ example/
 │   │   └── main.go
 │   ├── upload/                 # 本地文件上传示例
 │   │   └── main.go
-│   ├── oss/                    # 阿里云 OSS 示例（待补充）
-│   │   └── .gitkeep
-│   ├── cos/                    # 腾讯云 COS 示例（待补充）
-│   │   └── .gitkeep
+│   ├── oss/                    # 阿里云 OSS 预签名上传示例
+│   │   └── main.go
+│   ├── cos/                    # 腾讯云 COS 预签名上传示例
+│   │   └── main.go
+│   ├── qiniu/                  # 七牛云 kodo 预签名上传授权与预签名下载示例
+│   │   └── main.go
 │   ├── sftp/                   # SFTP 示例（待补充）
 │   │   └── .gitkeep
 │   └── local/                  # 本地存储示例（待补充）
@@ -121,6 +123,15 @@ go run example/attachment/upload/main.go
 
 # 运行 FTP 上传示例
 go run example/attachment/ftp/main.go
+
+# 运行阿里云 OSS 预签名上传示例
+go run example/attachment/oss/main.go
+
+# 运行腾讯云 COS 预签名上传示例
+go run example/attachment/cos/main.go
+
+# 运行七牛云预签名上传授权与预签名下载示例
+go run example/attachment/qiniu/main.go
 
 # 运行调试器组件示例
 go run example/debugger/basic_usage.go

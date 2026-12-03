@@ -106,7 +106,7 @@ type PushPlusStruct struct {
 
 // AttachmentStruct 附件配置
 type AttachmentStruct struct {
-	StorageType string `json:"storage_type" ini:"storage_type" default:"local"` // 存储类型 local/ftp/sftp/cos/oss
+	StorageType string `json:"storage_type" ini:"storage_type" default:"local"` // 存储类型 local/ftp/sftp/cos/oss/qiniu
 	LocalDir    string `json:"local_dir" ini:"local_dir" default:"attachment"`  // 本地附件目录，默认为 attachment
 
 	// 附件访问域名
@@ -137,6 +137,21 @@ type COSStruct struct {
 	Bucket    string `json:"bucket" ini:"bucket" default:""`                   // 腾讯云Cos Bucket
 	Region    string `json:"region" ini:"region" default:""`                   // 腾讯云Cos Region
 	Url       string `json:"url" ini:"url" default:""`                         // 腾讯云Cos Url
+
+	// 自定义附件访问域名(非平台配置，供程序调用，非必填，一定以"/"结尾)
+	CustomizeVisitDomain string `json:"customize_visit_domain,omitempty" ini:"customize_visit_domain,omitempty" default:""`
+}
+
+// QiniuStruct 七牛云 kodo 配置
+type QiniuStruct struct {
+	AccessKey string `json:"access_key" ini:"access_key" default:""` // 七牛云 AccessKey
+	SecretKey string `json:"secret_key" ini:"secret_key" default:""` // 七牛云 SecretKey
+	Bucket    string `json:"bucket" ini:"bucket" default:""`         // 七牛云 Bucket 名称
+	// 上传域名（可选），为空时使用 https://upload.qiniup.com（自动就近调度）
+	// 也可指定区域域名，如 https://upload-z1.qiniup.com（华北-北京）
+	UploadHost string `json:"upload_host" ini:"upload_host" default:""` // 上传域名
+	// 下载域名（预签名下载与流式下载必填），需在七牛控制台绑定到 Bucket，如 https://dl.example.com
+	DownloadDomain string `json:"download_domain" ini:"download_domain" default:""` // 下载域名
 
 	// 自定义附件访问域名(非平台配置，供程序调用，非必填，一定以"/"结尾)
 	CustomizeVisitDomain string `json:"customize_visit_domain,omitempty" ini:"customize_visit_domain,omitempty" default:""`
@@ -185,6 +200,7 @@ type DefaultConfigStruct struct {
 	Attachment AttachmentStruct `json:"attachment" ini:"attachment"` // 附件配置信息
 	Oss        OSSStruct        `json:"oss" ini:"oss"`               // oss配置信息
 	Cos        COSStruct        `json:"cos" ini:"cos"`               // cos配置信息
+	Qiniu      QiniuStruct      `json:"qiniu" ini:"qiniu"`           // 七牛云kodo配置信息
 	Project    ProjectStruct    `json:"project" ini:"project"`       // 项目配置信息
 	Repository RepositoryStruct `json:"repository" ini:"repository"` // 仓库配置信息
 	PushPlus   PushPlusStruct   `json:"pushplus" ini:"pushplus"`     // PushPlus 推送配置

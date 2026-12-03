@@ -4,12 +4,13 @@
 
 ## 概述
 
-Attachment 组件是一个功能强大的文件附件管理工具，支持多种文件类型（图片、音频、视频、办公文件、压缩文件等）的上传、存储和访问。组件提供统一的 API 接口，支持本地存储、腾讯云 COS、阿里云 OSS、FTP 和 SFTP 等多种存储方式。
+Attachment 组件是一个功能强大的文件附件管理工具，支持多种文件类型（图片、音频、视频、办公文件、压缩文件等）的上传、存储和访问。组件提供统一的 API 接口，支持本地存储、腾讯云 COS、阿里云 OSS、七牛云 Kodo、FTP 和 SFTP 等多种存储方式。
 
 ## 功能特性
 
-- **多存储支持**：支持本地存储、腾讯云 COS、阿里云 OSS、FTP、SFTP
-- **预签名上传**：OSS 与 COS 支持生成预签名 URL，客户端直传文件，服务端不中转数据
+- **多存储支持**：支持本地存储、腾讯云 COS、阿里云 OSS、七牛云 Kodo、FTP、SFTP
+- **预签名上传**：OSS、COS 与七牛云支持客户端直传，服务端不中转数据
+- **预签名下载**：OSS、COS 与七牛云支持生成私有签名下载 URL
 - **多种文件类型**：支持图片、音频、视频、办公文件、压缩文件等
 - **灵活配置**：可自定义文件大小限制、允许的文件扩展名
 - **自动目录管理**：按年月自动创建目录结构
@@ -249,7 +250,7 @@ AttachmentStruct 是附件存储的基础配置结构体：
 
 ```go
 type AttachmentStruct struct {
-    StorageType      string `json:"storage_type" default:"local"` // 存储类型: local/cos/oss/ftp/sftp
+    StorageType      string `json:"storage_type" default:"local"` // 存储类型: local/cos/oss/qiniu/ftp/sftp
     LocalDir         string `json:"local_dir" default:"uploads"`  // 本地存储目录
     VisitDomain      string `json:"visit_domain" default:"/"`     // 访问域名
     LocalVisitDomain string `json:"local_visit_domain"`           // 本地访问域名
@@ -383,9 +384,20 @@ func main() {
 }
 ```
 
-### 预签名上传（OSS / COS）
+### 各存储能力对照
 
-当需要由客户端直传文件到对象存储时，可以调用 `GetPresignURL` 生成预签名上传 URL，服务端无需中转文件数据。目前 `oss` 与 `cos` 两种存储类型支持该能力。
+| 能力 | OSS | COS | 七牛云 | FTP/SFTP |
+| --- | --- | --- | --- | --- |
+| 上传 / 下载 / 删除 / 列表 | ✅ | ✅ | ✅ | ✅ |
+| 预签名上传 | ✅（V4 签名 PUT URL） | ✅（签名 PUT URL） | ✅（upToken 表单上传，无 PUT URL 概念） | ❌ |
+| 预签名下载 | ✅ | ✅ | ✅ | ❌ |
+| 对象存在性探测 | ✅ | ✅ | ✅ | ❌（按存在处理） |
+| 元信息读取 | ✅ | ✅ | ✅ | ❌ |
+| 流式下载 | ✅ | ✅ | ✅ | ❌ |
+
+### 预签名上传（OSS / COS / 七牛云）
+
+当需要由客户端直传文件到对象存储时，可以调用 `GetPresignURL` 生成预签名上传 URL，服务端无需中转文件数据。目前 `oss`、`cos` 与 `qiniu` 三种存储类型支持该能力。
 
 #### 阿里云 OSS 预签名上传
 
@@ -516,14 +528,65 @@ func main() {
 ```
 
 **注意事项：**
-- 当前仅 `StorageType` 为 `oss` 与 `cos` 时支持预签名上传，其余存储类型返回 `remote.ErrPresignNotSupported`；新增存储类型只需实现 `remote.PresignUploader` 接口即可接入，无需修改上层方法。
-- 客户端需要使用 `PUT` 方法将文件内容上传至返回的 `url`。
+- 当前仅 `StorageType` 为 `oss`、`cos` 与 `qiniu` 时支持预签名上传，其余存储类型返回 `remote.ErrPresignNotSupported`；新增存储类型只需实现 `remote.PresignUploader` 接口即可接入，无需修改上层方法。
+- 客户端需要使用 `PUT` 方法将文件内容上传至返回的 `url`（oss / cos）。
 - 如果生成时指定了 `ContentType` 或 `Metadata`，返回的 `headers` 会包含对应签名头，客户端必须原样携带，否则签名校验会失败。
 - COS 仅对 `Content-Type` 等特定请求头以及 `x-cos-` 前缀的请求头参与签名。自定义元数据建议使用 `x-cos-meta-` 前缀；若未使用，组件会自动补齐为 `x-cos-meta-{key}`。
 - COS 预签名默认签入 Host，客户端必须使用返回的域名上传，不可改写为其他域名。
 - COS 支持使用永久密钥或 STS 临时密钥生成预签名 URL；使用临时密钥时需在 `COSStruct.Token` 中传入 SessionToken，生成的 URL 会自动携带 `x-cos-security-token`。
 - 预签名有效期最长不超过 7 天（604800 秒），超出会返回错误；`Expires` 为零时默认使用 10 分钟。
 - 远程客户端实例在首次调用时创建并缓存在 `Attachment` 实例中，同一实例重复调用时直接复用，无需重复创建；若运行期间修改了 `RemoteConfig`，会自动重建客户端。
+
+#### 七牛云上传授权（upToken 表单上传）
+
+七牛云的认证模型与 OSS/COS 不同：没有「预签名 PUT URL」，服务端只需生成上传凭证（upToken）。`GetPresignURL` 对七牛云返回的 `url` 为上传域名（默认 `https://upload.qiniup.com`，可通过 `QiniuStruct.UploadHost` 指定区域域名），返回的 `headers` 实际是**需要随 multipart/form-data 携带的表单字段**（`token`、`key`、`x-qn-meta-*`），而非 HTTP 请求头。前端直传时：
+
+```js
+const form = new FormData();
+for (const [key, value] of Object.entries(formFields)) {
+    form.append(key, value);       // token、key、元数据字段
+}
+form.append("file", file);         // 文件字段
+await fetch(url, { method: "POST", body: form });
+```
+
+七牛云差异说明：
+- `opts.ContentType` 无法签入请求头，组件会将其转换为上传策略的 `mimeLimit` 限制，服务端校验文件真实 MimeType，不匹配时返回 403；
+- 自定义元数据未使用 `x-qn-meta-` 前缀时会自动补齐；
+- 配置使用 `jcbaseGo.QiniuStruct`（AccessKey / SecretKey / Bucket / UploadHost / DownloadDomain），区域无需配置，SDK 会自动探测。
+
+### 预签名下载（OSS / COS / 七牛云）
+
+`GetPresignDownloadURL` 生成私有签名下载 URL，客户端直接 GET 即可下载，支持覆盖响应头（下载文件名、Content-Type 等）：
+
+```go
+url, headers, err := att.GetPresignDownloadURL(ctx, "releases/pkg.zip", &remote.PresignDownloadOptions{
+    Expires:                    30 * time.Minute,
+    ResponseContentDisposition: "attachment;filename=pkg.zip", // oss/cos 原样覆盖；qiniu 取 filename 通过 attname 实现
+    ResponseContentType:        "application/octet-stream",   // qiniu 不支持，会被忽略
+})
+```
+
+- OSS 返回的 `headers` 为 V4 签名请求头，客户端请求时需原样携带；COS 与七牛云签名全部在 URL 查询参数中，`headers` 为空 map。
+- 七牛云预签名下载与流式下载依赖 `QiniuStruct.DownloadDomain`（需在七牛控制台绑定到 Bucket）。
+
+### 对象元信息与流式下载
+
+```go
+// 读取对象元信息（大小、Content-Type、ETag、自定义元数据），对象不存在时返回 remote.ErrObjectNotFound
+meta, err := att.HeadObjectMeta(ctx, "images/2024/01/example.jpg")
+
+// 打开流式下载，适合大文件边读边处理（如分块校验哈希），调用方负责关闭
+reader, err := att.OpenDownload(ctx, "releases/pkg.zip", &remote.OpenDownloadOptions{
+    Range: "bytes=0-1023", // 可选，HTTP Range
+})
+if err == nil {
+    defer reader.Close()
+    _, _ = io.Copy(file, reader)
+}
+```
+
+`oss`、`cos` 与 `qiniu` 支持上述能力；其余存储类型返回 `remote.ErrPresignNotSupported`。
 
 ### 对象存在性检测
 
@@ -533,7 +596,7 @@ func main() {
 ok, err := att.ObjectExists(ctx, "images/2024/01/example.jpg")
 ```
 
-- `oss` 与 `cos` 通过 HEAD Object 低成本探测，对象不存在时返回 `(false, nil)`。
+- `oss` 与 `cos` 通过 HEAD Object 低成本探测，`qiniu` 通过 Stat 接口探测（612 视为不存在），对象不存在时均返回 `(false, nil)`。
 - 不支持探测的存储类型（如 FTP/SFTP）按「存在」处理，返回 `(true, nil)`，以保持既有秒传行为。
 
 ### 使用分组管理
@@ -679,7 +742,7 @@ FTP 与 SFTP 的用例在测试进程内启动本地服务器，测试结束自�
 1. **零外部依赖**：服务器绑定回环地址的随机端口，不占用固定端口，不产生端口冲突。
 2. **不落磁盘**：FTP 使用内存目录树，SFTP 使用内存文件系统，测试结束后数据随进程释放。
 3. **不新增依赖**：实现全部基于项目已有依赖（标准库、`jlaffaye/ftp`、`pkg/sftp`、`golang.org/x/crypto/ssh`）。
-4. **COS / OSS 用例**：仅做预签名 URL 的本地签名计算、存在性探测的上下文取消处理与客户端构造，不发起任何网络请求。
+4. **COS / OSS / 七牛云用例**：仅做预签名 URL 的本地签名计算、存在性探测的上下文取消处理与客户端构造，不发起任何网络请求。
 
 ### 已移除的真实测试服依赖
 
@@ -727,8 +790,11 @@ FTP 与 SFTP 的用例在测试进程内启动本地服务器，测试结束自�
 - `Save() *Attachment` - 保存文件
 - `ToMedia(src string, args ...interface{}) string` - 生成访问 URL
 - `ToSource(src string, args ...bool) string` - 将访问 URL 还原为相对路径（对齐 PHP 端 `Util::removeMediaDomain`）
-- `GetPresignURL(ctx context.Context, remotePath string, opts *remote.PresignOptions) (string, map[string]string, error)` - 生成预签名上传 URL，支持 oss 与 cos
-- `ObjectExists(ctx context.Context, remotePath string) (bool, error)` - 判断远端对象是否存在，支持 oss 与 cos
+- `GetPresignURL(ctx context.Context, remotePath string, opts *remote.PresignOptions) (string, map[string]string, error)` - 生成预签名上传 URL / 上传授权，支持 oss、cos 与 qiniu
+- `GetPresignDownloadURL(ctx context.Context, remotePath string, opts *remote.PresignDownloadOptions) (string, map[string]string, error)` - 生成预签名下载 URL，支持 oss、cos 与 qiniu
+- `ObjectExists(ctx context.Context, remotePath string) (bool, error)` - 判断远端对象是否存在，支持 oss、cos 与 qiniu
+- `HeadObjectMeta(ctx context.Context, remotePath string) (*remote.ObjectMeta, error)` - 读取远端对象元信息，支持 oss、cos 与 qiniu
+- `OpenDownload(ctx context.Context, remotePath string, opts *remote.OpenDownloadOptions) (io.ReadCloser, error)` - 打开流式下载，支持 oss、cos 与 qiniu
 - `HasError() bool` - 检查是否有错误
 - `Error() error` - 获取第一个错误
 - `Errors() []error` - 获取所有错误
