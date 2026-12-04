@@ -859,6 +859,9 @@ config := jcbaseGo.SelfHostedStruct{
 client, err := remote.NewSelfHostClient(remote.SelfHostConfig(config))
 ```
 
+**ini 配置注意**：`MaxExpires` 的类型是 `time.Duration`，ini 文件里必须写成带单位的字符串（如 `max_expires = 24h`）。
+写纯数字（如 `max_expires = 3600`）会被 ini.v1 解析为 **3600 纳秒**，而非 3600 秒；留空则保持零值并使用默认 24 小时。
+
 ### 应用挂载网关（标准库 net/http 示例）
 
 ```go
@@ -891,7 +894,13 @@ plan, err := att.GetUploadPlan(ctx, "images/a.png", nil)
 - 签名覆盖 `op / key / exp / maxBytes / 下载响应头`，使用 HMAC-SHA256 与常量时间比较；篡改任意字段或换密钥均无法通过校验。
 - 过期前同一 URL **可重复使用**：无状态 HMAC 不记录已消费 token，`nonce` 字段仅为协议预留，**不提供防重放能力**。需要一次性链接须在应用层另外实现消费记录。
 - 对象键拒绝绝对路径、反斜杠与 `..` 段，防止路径穿越；网关还要求 URL 路径中的 key 与签名载荷中的 key 完全一致。
-- 超限在签发侧（`UploadPlan.Headers` 前置提示）与网关侧（`MaxBytesReader` 兜底）双重生效。
+- 上传体积分两层：`MaxUploadSize` 是**业务侧**限制（写进签名 token 与 `UploadPlan.Headers`），
+  网关侧另有 `WithMaxRequestBodyBytes` **硬上限**（默认 100MB），取两者较小值生效。
+  即使业务配置为「不限制」，网关硬上限仍防止持有效签名的请求耗尽内存；可用
+  `gateway.NewHandler(client, signer, gateway.WithMaxRequestBodyBytes(10<<20))` 调整。
+- 下载优先走可 Seek 客户端 + `http.ServeContent`，标准库完整处理 Range/206/条件请求；
+  不可 Seek 的云存储降级路径会补齐 `Content-Range` / `Content-Length`，非法 Range 返回 416。
+- `plan.ExpiresAt` 与 token 内 `exp` 由同一个 `ClampExpires` 计算，前端按 `ExpiresAt` 续期判断不会误判。
 
 ## 错误处理
 

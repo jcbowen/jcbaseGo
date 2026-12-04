@@ -269,19 +269,20 @@ func (c *SelfHostClient) Capabilities() CapabilitySet {
 	}
 }
 
-// signExpiry 计算签名过期时间，取 opts.Expires（缺省 10 分钟）与配置上限中的较小值。
+// signExpiry 计算签名过期时间，取 opts.Expires（缺省 10 分钟）并与签名器 maxTTL 钳制。
+// 复用 signer.ClampExpires 保证 plan.ExpiresAt 与 token 内 exp 完全一致。
 //
 // 参数：
 //   - opts *PresignOptions: 预签名选项，可为 nil
 //
 // 返回值：
-//   - time.Time: 实际过期时间
+//   - time.Time: 实际过期时间（已钳制）
 func (c *SelfHostClient) signExpiry(opts *PresignOptions) time.Time {
 	expires := defaultPresignExpires
 	if opts != nil && opts.Expires > 0 {
 		expires = opts.Expires
 	}
-	return time.Now().Add(expires)
+	return c.signer.ClampExpires(time.Now().Add(expires))
 }
 
 // buildURL 拼接签名 URL：BaseURL + PathPrefix + 对象键 + ?token=...。
@@ -322,6 +323,12 @@ func (c *SelfHostClient) buildURL(remotePath string, p sign.Payload) (string, er
 //   - *UploadPlan: put-url 模式的上传计划，出错时为 nil
 //   - error: 键非法或签名失败时返回
 func (c *SelfHostClient) GetUploadPlan(ctx context.Context, remotePath string, opts *PresignOptions) (*UploadPlan, error) {
+	// 统一规范化：签名 payload、URL path、落盘 safePath 使用同一个键，
+	// 避免 a/./b.png 这类键在网关侧被 Clean 后与签名 key 比对失败。
+	if remotePath == "" {
+		return nil, &Error{Op: "GetUploadPlan", Err: errors.New("对象键不能为空")}
+	}
+	remotePath = path.Clean(remotePath)
 	if _, err := c.safePath(remotePath); err != nil {
 		return nil, &Error{Op: "GetUploadPlan", Err: err}
 	}
@@ -372,6 +379,10 @@ func (c *SelfHostClient) PresignUpload(ctx context.Context, remotePath string, o
 //   - map[string]string: 空 map（签名全部在 URL 查询参数中）
 //   - error: 键非法或签名失败时返回
 func (c *SelfHostClient) PresignGet(ctx context.Context, remotePath string, opts *PresignDownloadOptions) (string, map[string]string, error) {
+	if remotePath == "" {
+		return "", nil, &Error{Op: "PresignGet", Err: errors.New("对象键不能为空")}
+	}
+	remotePath = path.Clean(remotePath)
 	if _, err := c.safePath(remotePath); err != nil {
 		return "", nil, &Error{Op: "PresignGet", Err: err}
 	}
@@ -508,6 +519,36 @@ func (c *SelfHostClient) OpenDownload(ctx context.Context, remotePath string, op
 		end = info.Size() - 1
 	}
 	return &sectionReadCloser{Reader: io.NewSectionReader(file, start, end-start+1), Closer: file}, nil
+}
+
+// OpenSeekDownload 打开对象的可 Seek 下载流，供网关 http.ServeContent 使用。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象键
+//
+// 返回值：
+//   - io.ReadSeekCloser: 定位在起始位置的文件流，调用方负责关闭
+//   - error: 对象不存在返回包装了 ErrObjectNotFound 的错误；其它异常返回错误
+func (c *SelfHostClient) OpenSeekDownload(ctx context.Context, remotePath string) (io.ReadSeekCloser, error) {
+	full, err := c.safePath(remotePath)
+	if err != nil {
+		return nil, &Error{Op: "OpenSeekDownload", Err: err}
+	}
+	select {
+	case <-ctx.Done():
+		return nil, &Error{Op: "OpenSeekDownload", Err: ctx.Err()}
+	default:
+	}
+
+	file, err := os.Open(full)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", ErrObjectNotFound, remotePath)
+	}
+	if err != nil {
+		return nil, &Error{Op: "OpenSeekDownload", Err: err}
+	}
+	return file, nil
 }
 
 // sectionReadCloser 将 SectionReader 与文件句柄组合成 io.ReadCloser。

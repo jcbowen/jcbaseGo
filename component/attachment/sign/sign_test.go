@@ -105,6 +105,50 @@ func TestSigner_MaxTTLClamp(t *testing.T) {
 	}
 }
 
+func TestSigner_ClampExpiresMatchesToken(t *testing.T) {
+	s, err := New([]byte("secret"), WithMaxTTL(time.Hour))
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	// 期望 48h，超过 maxTTL：ClampExpires 与 Sign 内部钳制必须得到同一个 exp。
+	want := s.ClampExpires(time.Now().Add(48 * time.Hour))
+	token, err := s.Sign(Payload{Op: "upload", Key: "x", Expires: time.Now().Add(48 * time.Hour).Unix()})
+	if err != nil {
+		t.Fatalf("Sign() error: %v", err)
+	}
+	got, err := s.Verify(token)
+	if err != nil {
+		t.Fatalf("Verify() error: %v", err)
+	}
+	// 两次 time.Now() 可能跨整秒，允许 1 秒容差
+	if diff := got.Expires - want.Unix(); diff > 1 || diff < -1 {
+		t.Fatalf("token exp = %d, want ClampExpires = %d (diff %d)", got.Expires, want.Unix(), diff)
+	}
+	if s.MaxTTL() != time.Hour {
+		t.Fatalf("MaxTTL() = %v", s.MaxTTL())
+	}
+}
+
+func TestSigner_ZeroExpiresRejected(t *testing.T) {
+	s, err := New([]byte("secret"), WithMaxTTL(time.Hour))
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	// 未设置 Expires（零值）：token 应立即过期而非获得最长有效期
+	token, err := s.Sign(Payload{Op: "upload", Key: "x"})
+	if err != nil {
+		t.Fatalf("Sign() error: %v", err)
+	}
+	if _, err := s.Verify(token); !errors.Is(err, ErrExpired) {
+		t.Fatalf("Verify() error = %v, want ErrExpired", err)
+	}
+	// ClampExpires 对过去时间原样返回，不钳到最长有效期
+	past := time.Now().Add(-time.Minute)
+	if got := s.ClampExpires(past); !got.Equal(past) {
+		t.Fatalf("ClampExpires(past) = %v, want unchanged %v", got, past)
+	}
+}
+
 func TestNew_InvalidArgs(t *testing.T) {
 	if _, err := New(nil); !errors.Is(err, ErrEmptySecret) {
 		t.Fatalf("New(nil) error = %v, want ErrEmptySecret", err)

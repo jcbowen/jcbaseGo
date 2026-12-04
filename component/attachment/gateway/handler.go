@@ -10,6 +10,7 @@
 package gateway
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -17,20 +18,42 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jcbowen/jcbaseGo/component/attachment/remote"
 	"github.com/jcbowen/jcbaseGo/component/attachment/sign"
 )
 
+// defaultMaxRequestBodyBytes 网关请求体硬上限（100MB）。
+// 签名 payload.MaxBytes 为 0（业务侧不限制）时仍按此值设防，避免持有效签名的请求把任意大 body 读进内存。
+const defaultMaxRequestBodyBytes int64 = 100 << 20
+
 // Handler 是基于标准库 http.Handler 的签名网关处理器。
 type Handler struct {
-	client     remote.Client
-	signer     *sign.Signer
-	pathPrefix string
+	client              remote.Client
+	signer              *sign.Signer
+	pathPrefix          string
+	maxRequestBodyBytes int64
 }
 
 // Option 是 NewHandler 的可选配置函数。
 type Option func(*Handler)
+
+// WithMaxRequestBodyBytes 设置网关请求体硬上限，与签名 payload.MaxBytes 取较小值生效。
+// 传入非正数表示恢复默认值 100MB；这是网关层的连接保护，不等同于业务侧的 MaxUploadSize。
+//
+// 参数：
+//   - limit int64: 请求体最大字节数
+//
+// 返回值：
+//   - Option: 可传给 NewHandler 的配置函数
+//
+// 使用示例：
+//
+//	h, _ := gateway.NewHandler(client, signer, gateway.WithMaxRequestBodyBytes(10<<20))
+func WithMaxRequestBodyBytes(limit int64) Option {
+	return func(h *Handler) { h.maxRequestBodyBytes = limit }
+}
 
 // WithPathPrefix 设置网关挂载路径前缀，必须与签发端 SelfHostConfig.PathPrefix 一致。
 //
@@ -67,11 +90,17 @@ func NewHandler(client remote.Client, signer *sign.Signer, opts ...Option) (http
 	if client == nil || signer == nil {
 		return nil, errors.New("gateway: client and signer are required")
 	}
-	h := &Handler{client: client, signer: signer, pathPrefix: "/attachments/"}
+	h := &Handler{
+		client: client, signer: signer, pathPrefix: "/attachments/",
+		maxRequestBodyBytes: defaultMaxRequestBodyBytes,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(h)
 		}
+	}
+	if h.maxRequestBodyBytes <= 0 {
+		h.maxRequestBodyBytes = defaultMaxRequestBodyBytes
 	}
 	if !strings.HasPrefix(h.pathPrefix, "/") || !strings.HasSuffix(h.pathPrefix, "/") {
 		return nil, fmt.Errorf("gateway: invalid path prefix %q", h.pathPrefix)
@@ -152,7 +181,8 @@ func (h *Handler) objectKey(requestPath string) (string, error) {
 	return path.Clean(key), nil
 }
 
-// handleUpload 读取请求体并写入客户端，强制签名中的体积上限。
+// handleUpload 读取请求体并写入客户端，强制「签名上限」与「网关硬上限」两者中的较小值。
+// 即使签名 payload.MaxBytes 为 0（业务不限制），网关硬上限仍生效，避免无界内存读取。
 //
 // 参数：
 //   - w http.ResponseWriter: 响应写入器
@@ -162,11 +192,11 @@ func (h *Handler) objectKey(requestPath string) (string, error) {
 // 返回值：
 //   - 无
 func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request, payload sign.Payload) {
-	var body io.Reader = r.Body
-	if payload.MaxBytes > 0 {
-		body = http.MaxBytesReader(w, r.Body, payload.MaxBytes)
+	limit := h.maxRequestBodyBytes
+	if payload.MaxBytes > 0 && payload.MaxBytes < limit {
+		limit = payload.MaxBytes
 	}
-	data, err := io.ReadAll(body)
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -176,7 +206,7 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request, payload s
 		writeError(w, http.StatusBadRequest, "read body failed")
 		return
 	}
-	if payload.MaxBytes > 0 && int64(len(data)) > payload.MaxBytes {
+	if int64(len(data)) > limit {
 		writeError(w, http.StatusRequestEntityTooLarge, "payload too large")
 		return
 	}
@@ -188,6 +218,8 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request, payload s
 }
 
 // handleDownload 从客户端读取对象并写入响应，支持签名中的响应头覆盖。
+// 优先使用 SeekDownloader + http.ServeContent 处理完整 HTTP 语义（Range/206/If-Modified-Since）；
+// 不可 Seek 的客户端降级到 StreamDownloader 并补齐 206 协议头；最差退化为一次性全量下载。
 //
 // 参数：
 //   - w http.ResponseWriter: 响应写入器
@@ -199,6 +231,28 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request, payload s
 // 返回值：
 //   - 无
 func (h *Handler) handleDownload(w http.ResponseWriter, r *http.Request, payload sign.Payload, key string, headOnly bool) {
+	h.applyDownloadHeaders(w, payload)
+
+	if seeker, ok := h.client.(remote.SeekDownloader); ok {
+		h.serveSeekable(w, r, seeker, key)
+		return
+	}
+	if streamer, ok := h.client.(remote.StreamDownloader); ok {
+		h.serveStream(w, r, streamer, key, headOnly)
+		return
+	}
+	h.serveFull(w, r, key, headOnly)
+}
+
+// applyDownloadHeaders 将签名载荷中的下载响应头覆盖项写入响应。
+//
+// 参数：
+//   - w http.ResponseWriter: 响应写入器
+//   - payload sign.Payload: 已校验的签名载荷
+//
+// 返回值：
+//   - 无
+func (h *Handler) applyDownloadHeaders(w http.ResponseWriter, payload sign.Payload) {
 	if payload.Disposition != "" {
 		w.Header().Set("Content-Disposition", payload.Disposition)
 	}
@@ -208,26 +262,20 @@ func (h *Handler) handleDownload(w http.ResponseWriter, r *http.Request, payload
 	if payload.CacheControl != "" {
 		w.Header().Set("Cache-Control", payload.CacheControl)
 	}
+}
 
-	streamer, ok := h.client.(remote.StreamDownloader)
-	if !ok {
-		data, err := h.client.Download(r.Context(), key)
-		if errors.Is(err, remote.ErrObjectNotFound) {
-			writeError(w, http.StatusNotFound, "object not found")
-			return
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "download failed")
-			return
-		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		if !headOnly {
-			_, _ = w.Write(data)
-		}
-		return
-	}
-
-	reader, err := streamer.OpenDownload(r.Context(), key, &remote.OpenDownloadOptions{Range: r.Header.Get("Range")})
+// serveSeekable 用 http.ServeContent 输出可 Seek 的下载流，标准库完整处理 Range/206/条件请求。
+//
+// 参数：
+//   - w http.ResponseWriter: 响应写入器
+//   - r *http.Request: 下载请求
+//   - seeker remote.SeekDownloader: 可 Seek 的客户端
+//   - key string: 对象键
+//
+// 返回值：
+//   - 无
+func (h *Handler) serveSeekable(w http.ResponseWriter, r *http.Request, seeker remote.SeekDownloader, key string) {
+	reader, err := seeker.OpenSeekDownload(r.Context(), key)
 	if errors.Is(err, remote.ErrObjectNotFound) {
 		writeError(w, http.StatusNotFound, "object not found")
 		return
@@ -238,15 +286,176 @@ func (h *Handler) handleDownload(w http.ResponseWriter, r *http.Request, payload
 	}
 	defer func() { _ = reader.Close() }()
 
-	if r.Header.Get("Range") != "" {
-		w.Header().Set("Accept-Ranges", "bytes")
-		w.WriteHeader(http.StatusPartialContent)
-	} else {
-		w.WriteHeader(http.StatusOK)
+	modTime := time.Time{}
+	if meta := h.objectMeta(r.Context(), key); meta != nil {
+		modTime = meta.LastModified
+		if w.Header().Get("Content-Type") == "" && meta.ContentType != "" {
+			w.Header().Set("Content-Type", meta.ContentType)
+		}
 	}
+	http.ServeContent(w, r, path.Base(key), modTime, reader)
+}
+
+// objectMeta 从客户端读取对象元信息，客户端不支持元信息接口或读取失败时返回 nil。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - key string: 对象键
+//
+// 返回值：
+//   - *remote.ObjectMeta: 对象元信息；不可用时为 nil
+func (h *Handler) objectMeta(ctx context.Context, key string) *remote.ObjectMeta {
+	metaReader, ok := h.client.(remote.ObjectMetaReader)
+	if !ok {
+		return nil
+	}
+	meta, err := metaReader.HeadObjectMeta(ctx, key)
+	if err != nil {
+		return nil
+	}
+	return meta
+}
+
+// serveStream 输出不可 Seek 的流式下载，手动补齐 206 所需的 Content-Range / Content-Length。
+// 非法或越界 Range 返回 416；其余错误按 404/500 分类。
+//
+// 参数：
+//   - w http.ResponseWriter: 响应写入器
+//   - r *http.Request: 下载请求
+//   - streamer remote.StreamDownloader: 流式下载客户端
+//   - key string: 对象键
+//   - headOnly bool: 是否仅返回响应头
+//
+// 返回值：
+//   - 无
+func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, streamer remote.StreamDownloader, key string, headOnly bool) {
+	rangeHeader := r.Header.Get("Range")
+	reader, err := streamer.OpenDownload(r.Context(), key, &remote.OpenDownloadOptions{Range: rangeHeader})
+	if errors.Is(err, remote.ErrObjectNotFound) {
+		writeError(w, http.StatusNotFound, "object not found")
+		return
+	}
+	if errors.Is(err, remote.ErrOptionUnsupported) {
+		// RFC 7233：416 时 Content-Range 为「bytes 星号 / 总大小」，总大小未知时该位用星号。
+		contentRange := "bytes */*"
+		if meta := h.objectMeta(r.Context(), key); meta != nil {
+			contentRange = fmt.Sprintf("bytes */%d", meta.Size)
+		}
+		w.Header().Set("Content-Range", contentRange)
+		writeError(w, http.StatusRequestedRangeNotSatisfiable, "range not satisfiable")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "download failed")
+		return
+	}
+	defer func() { _ = reader.Close() }()
+
+	if rangeHeader == "" {
+		w.WriteHeader(http.StatusOK)
+		if !headOnly {
+			_, _ = io.Copy(w, reader)
+		}
+		return
+	}
+
+	// 206 响应必须带 Content-Range；从对象元信息取总大小，无法获取时按未知长度处理。
+	total, totalKnown := int64(0), false
+	if meta := h.objectMeta(r.Context(), key); meta != nil {
+		total, totalKnown = meta.Size, true
+	}
+	start, end, rangeErr := parseSingleRange(rangeHeader)
+	if rangeErr == nil && totalKnown {
+		if end < 0 || end >= total {
+			end = total - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+	}
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.WriteHeader(http.StatusPartialContent)
 	if !headOnly {
 		_, _ = io.Copy(w, reader)
 	}
+}
+
+// objectTotal 从客户端元信息读取对象总字节数，用于构造 Content-Range。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - key string: 对象键
+//
+// 返回值：
+//   - int64: 对象总字节数；无法确定时为 0
+//   - bool: 是否成功获取总字节数
+func (h *Handler) objectTotal(ctx context.Context, key string) (int64, bool) {
+	metaReader, ok := h.client.(remote.ObjectMetaReader)
+	if !ok {
+		return 0, false
+	}
+	meta, err := metaReader.HeadObjectMeta(ctx, key)
+	if err != nil || meta == nil || meta.Size < 0 {
+		return 0, false
+	}
+	return meta.Size, true
+}
+
+// serveFull 以一次性下载方式输出对象，忽略 Range 请求头。
+//
+// 参数：
+//   - w http.ResponseWriter: 响应写入器
+//   - r *http.Request: 下载请求
+//   - key string: 对象键
+//   - headOnly bool: 是否仅返回响应头
+//
+// 返回值：
+//   - 无
+func (h *Handler) serveFull(w http.ResponseWriter, r *http.Request, key string, headOnly bool) {
+	data, err := h.client.Download(r.Context(), key)
+	if errors.Is(err, remote.ErrObjectNotFound) {
+		writeError(w, http.StatusNotFound, "object not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "download failed")
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	if !headOnly {
+		_, _ = w.Write(data)
+	}
+}
+
+// parseSingleRange 解析 bytes=start-end 形式的单段 Range，供降级路径构造 Content-Range。
+//
+// 参数：
+//   - value string: Range 请求头值
+//
+// 返回值：
+//   - int64: 起始偏移（含）
+//   - int64: 结束偏移（含），-1 表示未指定
+//   - error: 格式非法时返回错误
+func parseSingleRange(value string) (int64, int64, error) {
+	if !strings.HasPrefix(value, "bytes=") {
+		return 0, 0, errors.New("missing bytes= prefix")
+	}
+	parts := strings.SplitN(strings.TrimPrefix(value, "bytes="), "-", 2)
+	if len(parts) != 2 || parts[0] == "" {
+		return 0, 0, errors.New("expected bytes=start-end")
+	}
+	start, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, errors.New("invalid start")
+	}
+	if parts[1] == "" {
+		return start, -1, nil
+	}
+	end, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || end < 0 {
+		return 0, 0, errors.New("invalid end")
+	}
+	return start, end, nil
 }
 
 // handleDelete 删除对象。

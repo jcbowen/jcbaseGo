@@ -98,8 +98,49 @@ func New(secret []byte, opts ...Option) (*Signer, error) {
 	return s, nil
 }
 
+// MaxTTL 返回签名器配置的最大有效期，供签发方在构造 plan.ExpiresAt 时复用同一上限，
+// 避免「plan 声明的过期时间」与「token 内实际过期时间」出现偏差。
+//
+// 返回值：
+//   - time.Duration: 最大有效期
+//
+// 使用示例：
+//
+//	expiresAt := time.Now().Add(opts.Expires)
+//	if expiresAt.After(time.Now().Add(signer.MaxTTL())) {
+//	    expiresAt = time.Now().Add(signer.MaxTTL())
+//	}
+func (s *Signer) MaxTTL() time.Duration {
+	return s.maxTTL
+}
+
+// ClampExpires 将给定过期时间钳制到 [now, now+maxTTL] 区间，与 Sign 内部使用同一逻辑。
+// 签发方应调用本方法计算 plan.ExpiresAt，保证对外声明的过期时间与 token 内 exp 一致。
+// 过去时间（含零值）原样返回：token 立即过期，避免「忘传 Expires 反而获得最长有效期」。
+//
+// 参数：
+//   - expires time.Time: 期望的过期时间
+//
+// 返回值：
+//   - time.Time: 钳制后的过期时间
+//
+// 使用示例：
+//
+//	expiresAt := signer.ClampExpires(time.Now().Add(48 * time.Hour))
+func (s *Signer) ClampExpires(expires time.Time) time.Time {
+	now := time.Now()
+	if expires.Unix() <= now.Unix() {
+		return expires
+	}
+	if maxExpires := now.Add(s.maxTTL).Unix(); expires.Unix() > maxExpires {
+		return time.Unix(maxExpires, 0)
+	}
+	return expires
+}
+
 // Sign 签发一个 token，格式为 base64url(JSON).base64url(HMAC-SHA256)。
-// 有效期会被钳制到 New 配置的 maxTTL 以内；MaxBytes 为负数时按 0 处理。
+// 有效期会被钳制到 New 配置的 maxTTL 以内；未设置或为过去时间时 token 立即过期，
+// MaxBytes 为负数时按 0 处理。
 //
 // 参数：
 //   - p Payload: 载荷，Op 与 Key 不应为空
@@ -116,11 +157,7 @@ func New(secret []byte, opts ...Option) (*Signer, error) {
 //	    MaxBytes: 5 << 20,
 //	})
 func (s *Signer) Sign(p Payload) (string, error) {
-	now := time.Now()
-	maxExpires := now.Add(s.maxTTL).Unix()
-	if p.Expires <= now.Unix() || p.Expires > maxExpires {
-		p.Expires = maxExpires
-	}
+	p.Expires = s.ClampExpires(time.Unix(p.Expires, 0)).Unix()
 	if p.MaxBytes < 0 {
 		p.MaxBytes = 0
 	}
