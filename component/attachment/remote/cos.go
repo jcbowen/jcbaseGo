@@ -193,6 +193,25 @@ func (c *COSClient) Close() error {
 	return nil
 }
 
+// Capabilities 实现了 CapabilityReporter 接口，返回 COS 客户端的能力矩阵。
+// COS 全量支持 CRUD 与全部可选能力，且无配置级可用性限制。
+//
+// 返回值：
+//   - CapabilitySet: 当前实例的能力矩阵
+func (c *COSClient) Capabilities() CapabilitySet {
+	return CapabilitySet{
+		Upload:          capSupported(),
+		Download:        capSupported(),
+		Delete:          capSupported(),
+		List:            capSupported(),
+		PresignUpload:   capSupported(),
+		PresignDownload: capSupported(),
+		ObjectExists:    capSupported(),
+		ObjectMeta:      capSupported(),
+		StreamDownload:  capSupported(),
+	}
+}
+
 // Exists 判断指定对象是否已存在于COS中。
 // 底层使用 HEAD Object，只取对象元信息不下载内容，开销较低。
 // 参数：
@@ -226,15 +245,16 @@ func (c *COSClient) Exists(ctx context.Context, remotePath string) (bool, error)
 	return false, &Error{Op: "Exists", Err: err}
 }
 
-// PresignUpload 生成用于上传指定对象的预签名 URL，客户端需使用 PUT 方法上传文件内容。
+// GetUploadPlan 生成用于上传指定对象的自描述直传计划（put-url 模式）。
+// 客户端需按 plan.Method（PUT）携带 plan.Headers 将文件体上传至 plan.URL。
+//
 // 参数：
 //   - ctx context.Context: 上下文
 //   - remotePath string: 对象在存储桶中的路径（Key）
 //   - opts *PresignOptions: 预签名选项，nil 时表示使用默认选项（默认有效期 10 分钟，不签名额外请求头）
 //
 // 返回值：
-//   - string: 预签名 URL
-//   - map[string]string: 需要在上传请求中原样携带的已签名请求头，恒为非 nil
+//   - *UploadPlan: 自描述上传计划（Mode=put-url），恒为非 nil（出错时为 nil）
 //   - error: 生成过程中出现的错误
 //
 // 说明：
@@ -244,15 +264,15 @@ func (c *COSClient) Exists(ctx context.Context, remotePath string) (bool, error)
 //
 // 使用示例：
 //
-//	url, headers, err := client.PresignUpload(ctx, "images/2026/08/xxx.png", &PresignOptions{
+//	plan, err := client.GetUploadPlan(ctx, "images/2026/08/xxx.png", &PresignOptions{
 //	    Expires:     10 * time.Minute,
 //	    ContentType: "image/jpeg",
-//	    Metadata:    map[string]string{"x-cos-meta-uid": "12345"},
+//	    Metadata:    map[string]string{"uid": "12345"},
 //	})
-func (c *COSClient) PresignUpload(ctx context.Context, remotePath string, opts *PresignOptions) (string, map[string]string, error) {
+func (c *COSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *PresignOptions) (*UploadPlan, error) {
 	select {
 	case <-ctx.Done():
-		return "", nil, &Error{Op: "PresignUpload", Err: ctx.Err()}
+		return nil, &Error{Op: "GetUploadPlan", Err: ctx.Err()}
 	default:
 	}
 
@@ -264,10 +284,28 @@ func (c *COSClient) PresignUpload(ctx context.Context, remotePath string, opts *
 	presignOpt, signedHeaders := buildCOSPresignHeader(opts)
 	presignedURL, err := c.client.Object.GetPresignedURL2(ctx, http.MethodPut, remotePath, expires, presignOpt)
 	if err != nil {
-		return "", nil, &Error{Op: "PresignUpload", Err: err}
+		return nil, &Error{Op: "GetUploadPlan", Err: err}
 	}
 
-	return presignedURL.String(), signedHeaders, nil
+	return &UploadPlan{
+		Mode:      UploadModePutURL,
+		Method:    http.MethodPut,
+		URL:       presignedURL.String(),
+		Headers:   signedHeaders,
+		ExpiresAt: time.Now().Add(expires),
+	}, nil
+}
+
+// PresignUpload 生成用于上传指定对象的预签名三元组（URL + 已签名请求头）。
+//
+// Deprecated: 请使用 GetUploadPlan 获取自描述上传计划，调用方无需再按存储类型
+// 解释返回的 map 语义。本方法保留以兼容旧 PresignUploader 路径。
+func (c *COSClient) PresignUpload(ctx context.Context, remotePath string, opts *PresignOptions) (string, map[string]string, error) {
+	plan, err := c.GetUploadPlan(ctx, remotePath, opts)
+	if err != nil {
+		return "", nil, err
+	}
+	return plan.URL, plan.Headers, nil
 }
 
 // buildCOSPresignHeader 将预签名选项转换为参与签名的请求头。

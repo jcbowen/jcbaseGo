@@ -228,6 +228,26 @@ func (c *FTPClient) Close() error {
 	return nil
 }
 
+// Capabilities 实现了 CapabilityReporter 接口，返回 FTP 客户端的能力矩阵。
+// FTP 仅支持基础 CRUD；预签名、对象探测、元信息与流式下载均不受支持，
+// 上层 Attachment 会据此返回 ErrCapabilityUnsupported 或维持秒传语义。
+//
+// 返回值：
+//   - CapabilitySet: 当前实例的能力矩阵
+func (c *FTPClient) Capabilities() CapabilitySet {
+	return CapabilitySet{
+		Upload:          capSupported(),
+		Download:        capSupported(),
+		Delete:          capSupported(),
+		List:            capSupported(),
+		PresignUpload:   capUnsupported("FTP 协议不支持预签名上传"),
+		PresignDownload: capUnsupported("FTP 协议不支持预签名下载"),
+		ObjectExists:    capUnsupported("FTP 无低成本对象探测能力，上层按「存在」处理以保持秒传行为"),
+		ObjectMeta:      capUnsupported("FTP 协议不支持对象元信息读取"),
+		StreamDownload:  capUnsupported("FTP 协议不支持流式下载"),
+	}
+}
+
 // ensureConnected 检测当前 FTP 连接是否可用，若不可用则尝试重连。
 // 调用方必须已经持有 c.mu 锁。
 func (c *FTPClient) ensureConnected() error {

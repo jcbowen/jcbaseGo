@@ -530,6 +530,10 @@ func (a *Attachment) formatFileSize(size int64) string {
 //   - 是否支持预签名由远程客户端是否实现 remote.PresignUploader 接口决定，
 //     新增存储类型实现该接口后无需修改本方法。
 //   - 远程客户端实例在首次调用时创建并缓存在 Attachment 实例中，重复调用时直接复用。
+//
+// Deprecated: 返回的三元组无法自描述上传协议（OSS/COS 为 PUT+请求头，
+// 七牛云为 POST+表单字段），调用方需按存储类型分别解释。请改用 GetUploadPlan，
+// 按返回的 remote.UploadPlan.Mode 统一执行客户端直传。
 func (a *Attachment) GetPresignURL(ctx context.Context, remotePath string, opts *remote.PresignOptions) (string, map[string]string, error) {
 	client, err := a.getRemoteClient()
 	if err != nil {
@@ -542,6 +546,70 @@ func (a *Attachment) GetPresignURL(ctx context.Context, remotePath string, opts 
 	}
 
 	return presigner.PresignUpload(ctx, remotePath, opts)
+}
+
+// GetUploadPlan 生成客户端直传的自描述上传计划，前端按 remote.UploadPlan.Mode
+// 统一执行，无需感知具体存储类型：
+//   - put-url 模式：按 plan.Method（PUT）携带 plan.Headers 将文件体请求至 plan.URL；
+//   - form-token 模式：以 multipart/form-data 将 plan.FormFields 与文件字段
+//     plan.FileField 一并 POST 至 plan.URL。
+//
+// oss、cos 与 qiniu 支持该能力；其余存储类型返回包装了 remote.ErrCapabilityUnsupported 的错误。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象在存储桶中的路径（Key）
+//   - opts *remote.PresignOptions: 预签名选项，nil 时表示使用默认选项
+//
+// 返回值：
+//   - *remote.UploadPlan: 自描述上传计划，恒为非 nil（出错时为 nil）
+//   - error: 存储类型不支持（remote.ErrCapabilityUnsupported）或生成过程出错时返回错误
+//
+// 使用示例：
+//
+//	plan, err := att.GetUploadPlan(ctx, "images/2026/08/xxx.png", &remote.PresignOptions{
+//		Expires:     10 * time.Minute,
+//		ContentType: "image/jpeg",
+//	})
+//	// 将 plan 序列化为 JSON 下发给前端，前端按 plan.Mode 分流执行直传
+func (a *Attachment) GetUploadPlan(ctx context.Context, remotePath string, opts *remote.PresignOptions) (*remote.UploadPlan, error) {
+	client, err := a.getRemoteClient()
+	if err != nil {
+		return nil, err
+	}
+
+	planner, ok := client.(remote.UploadPlanner)
+	if !ok {
+		return nil, fmt.Errorf("%w: 存储类型 %s 不支持客户端直传（GetUploadPlan）", remote.ErrCapabilityUnsupported, a.BaseConfig.StorageType)
+	}
+
+	return planner.GetUploadPlan(ctx, remotePath, opts)
+}
+
+// CheckRemoteCapabilities 立即创建远程客户端并校验其具备全部所需能力
+// （Supported 且 Available）。建议在应用启动期按实际依赖显式声明，
+// 配置残缺时启动即失败，避免「上线后首次下载才发现 DownloadDomain 未配置」：
+//
+//	att := attachment.New(c, baseConfig, remoteConfig)
+//	if err := att.CheckRemoteCapabilities(remote.CapabilityDownload, remote.CapabilityPresignDownload); err != nil {
+//		log.Fatalf("存储能力校验失败: %v", err)
+//	}
+//
+// 注意：仅依赖上传/管理能力的场景无需调用本方法，客户端可正常创建；
+// 能力缺失时返回的错误可用 errors.Is 匹配 remote.ErrCapabilityUnsupported /
+// remote.ErrCapabilityUnavailable 细分处理。
+//
+// 参数：
+//   - required ...remote.Capability: 所需能力列表，为空时仅验证客户端可创建
+//
+// 返回值：
+//   - error: 客户端创建失败或能力缺失时返回错误；全部通过返回 nil
+func (a *Attachment) CheckRemoteCapabilities(required ...remote.Capability) error {
+	client, err := a.getRemoteClient()
+	if err != nil {
+		return err
+	}
+	return remote.RequireCapabilities(client, required...)
 }
 
 // ObjectExists 判断指定路径的对象是否已存在于远端存储。
@@ -586,7 +654,7 @@ func (a *Attachment) ObjectExists(ctx context.Context, remotePath string) (bool,
 //   - string: 预签名下载 URL
 //   - map[string]string: 请求该 URL 时需携带的请求头；oss 为已签名请求头（需原样携带），
 //     cos 与 qiniu 签名全部在 URL 中，返回空 map
-//   - error: 存储类型不支持（remote.ErrPresignNotSupported）或生成过程出错时返回错误
+//   - error: 存储类型不支持（remote.ErrCapabilityUnsupported）或生成过程出错时返回错误
 //
 // 使用示例：
 //
@@ -602,7 +670,7 @@ func (a *Attachment) GetPresignDownloadURL(ctx context.Context, remotePath strin
 
 	downloader, ok := client.(remote.PresignDownloader)
 	if !ok {
-		return "", nil, remote.ErrPresignNotSupported
+		return "", nil, fmt.Errorf("%w: 存储类型 %s 不支持预签名下载", remote.ErrCapabilityUnsupported, a.BaseConfig.StorageType)
 	}
 
 	return downloader.PresignGet(ctx, remotePath, opts)
@@ -631,7 +699,7 @@ func (a *Attachment) HeadObjectMeta(ctx context.Context, remotePath string) (*re
 
 	reader, ok := client.(remote.ObjectMetaReader)
 	if !ok {
-		return nil, remote.ErrPresignNotSupported
+		return nil, fmt.Errorf("%w: 存储类型 %s 不支持读取对象元信息", remote.ErrCapabilityUnsupported, a.BaseConfig.StorageType)
 	}
 
 	return reader.HeadObjectMeta(ctx, remotePath)
@@ -663,7 +731,7 @@ func (a *Attachment) OpenDownload(ctx context.Context, remotePath string, opts *
 
 	downloader, ok := client.(remote.StreamDownloader)
 	if !ok {
-		return nil, remote.ErrPresignNotSupported
+		return nil, fmt.Errorf("%w: 存储类型 %s 不支持流式下载", remote.ErrCapabilityUnsupported, a.BaseConfig.StorageType)
 	}
 
 	return downloader.OpenDownload(ctx, remotePath, opts)

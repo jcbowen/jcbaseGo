@@ -108,6 +108,30 @@ func NewQiniuClient(config QiniuConfig) (*QiniuClient, error) {
 	}, nil
 }
 
+// Capabilities 实现了 CapabilityReporter 接口，返回七牛云客户端的能力矩阵。
+// 注意：download / presign-download / stream-download 三项均依赖绑定到空间的
+// DownloadDomain，未配置时状态为「支持但暂不可用」，补齐配置后即恢复。
+//
+// 返回值：
+//   - CapabilitySet: 当前实例的能力矩阵
+func (c *QiniuClient) Capabilities() CapabilitySet {
+	downloadStatus := capSupported()
+	if c.downloadDomain == "" {
+		downloadStatus = capUnavailable("七牛云下载依赖 DownloadDomain，当前未配置（QiniuStruct.DownloadDomain）")
+	}
+	return CapabilitySet{
+		Upload:          capSupported(),
+		Download:        downloadStatus,
+		Delete:          capSupported(),
+		List:            capSupported(),
+		PresignUpload:   capSupported(),
+		PresignDownload: downloadStatus,
+		ObjectExists:    capSupported(),
+		ObjectMeta:      capSupported(),
+		StreamDownload:  downloadStatus,
+	}
+}
+
 // Upload 实现了Client接口的Upload方法。
 // 七牛云通过「上传凭证 + 表单上传」完成上传，凭证按 bucket:key 精确授权，有效期 10 分钟。
 func (c *QiniuClient) Upload(ctx context.Context, remotePath string, data []byte) error {
@@ -275,23 +299,15 @@ func (c *QiniuClient) Exists(ctx context.Context, remotePath string) (bool, erro
 	return false, &Error{Op: "Exists", Err: err}
 }
 
-// PresignUpload 生成七牛云的上传授权信息。
+// GetUploadPlan 生成七牛云的自描述直传计划（form-token 模式）。
 //
 // 模型差异说明（与 OSS/COS 必读）：七牛云表单上传没有「预签名 PUT URL」的概念，
-// 服务端只需生成上传凭证（upToken）。因此本方法返回的 string 为上传域名 URL，
-// 返回的 map 是需要随 multipart/form-data 一并携带的表单字段（非 HTTP 请求头）：
+// 服务端只需生成上传凭证（upToken）。因此计划为 form-token 模式：
+// 客户端以 multipart/form-data 将 FormFields 与文件字段 FileField 一并 POST 至 URL：
 //
 //   - token: 上传凭证（必填），由上传策略生成并按 bucket:key 精确授权
 //   - key:   目标对象键
 //   - x-qn-meta-xxx: 自定义元数据（Metadata 会自动补齐 x-qn-meta- 前缀）
-//
-// 客户端直传示例：
-//
-//	form := new(bytes.Buffer)
-//	writer := multipart.NewWriter(form)
-//	// 1. 逐个写入返回的表单字段（token、key、元数据）
-//	// 2. 写入文件字段 file
-//	// 3. POST 至返回的 url，Content-Type 使用 writer.FormDataContentType()
 //
 // 参数：
 //   - ctx context.Context: 上下文
@@ -299,8 +315,7 @@ func (c *QiniuClient) Exists(ctx context.Context, remotePath string) (bool, erro
 //   - opts *PresignOptions: 预签名选项，nil 时表示使用默认选项（默认有效期 10 分钟）
 //
 // 返回值：
-//   - string: 上传域名 URL（如 https://upload.qiniup.com，可通过配置指定区域域名）
-//   - map[string]string: 需要随 multipart/form-data 携带的表单字段，恒为非 nil
+//   - *UploadPlan: 自描述上传计划（Mode=form-token），恒为非 nil（出错时为 nil）
 //   - error: 生成过程中出现的错误
 //
 // 说明：
@@ -308,10 +323,10 @@ func (c *QiniuClient) Exists(ctx context.Context, remotePath string) (bool, erro
 //     MimeLimit 限制，服务端会校验文件真实 MimeType，不匹配时返回 403；
 //   - 自定义元数据若未使用 x-qn-meta- 前缀，会自动补齐为 x-qn-meta-{key}；
 //     七牛云要求元数据字段值非空，空值会被忽略（与 SDK 行为一致）。
-func (c *QiniuClient) PresignUpload(ctx context.Context, remotePath string, opts *PresignOptions) (string, map[string]string, error) {
+func (c *QiniuClient) GetUploadPlan(ctx context.Context, remotePath string, opts *PresignOptions) (*UploadPlan, error) {
 	select {
 	case <-ctx.Done():
-		return "", nil, &Error{Op: "PresignUpload", Err: ctx.Err()}
+		return nil, &Error{Op: "GetUploadPlan", Err: ctx.Err()}
 	default:
 	}
 
@@ -321,7 +336,7 @@ func (c *QiniuClient) PresignUpload(ctx context.Context, remotePath string, opts
 		Expires: uint64(expires.Seconds()),
 	}
 
-	// 返回值语义为「随表单携带的字段」而非已签名 HTTP 请求头
+	// 表单字段（非已签名 HTTP 请求头）
 	fields := map[string]string{"key": remotePath}
 
 	if opts != nil {
@@ -344,7 +359,26 @@ func (c *QiniuClient) PresignUpload(ctx context.Context, remotePath string, opts
 
 	fields["token"] = putPolicy.UploadToken(c.mac)
 
-	return c.uploadHost, fields, nil
+	return &UploadPlan{
+		Mode:       UploadModeFormToken,
+		Method:     http.MethodPost,
+		URL:        c.uploadHost,
+		FormFields: fields,
+		FileField:  "file",
+		ExpiresAt:  time.Now().Add(expires),
+	}, nil
+}
+
+// PresignUpload 生成七牛云的上传授权三元组（URL 为上传域名，map 为表单字段）。
+//
+// Deprecated: 请使用 GetUploadPlan 获取自描述上传计划，调用方无需再按存储类型
+// 解释返回的 map 语义。本方法保留以兼容旧 PresignUploader 路径。
+func (c *QiniuClient) PresignUpload(ctx context.Context, remotePath string, opts *PresignOptions) (string, map[string]string, error) {
+	plan, err := c.GetUploadPlan(ctx, remotePath, opts)
+	if err != nil {
+		return "", nil, err
+	}
+	return plan.URL, plan.FormFields, nil
 }
 
 // PresignGet 生成用于下载指定对象的预签名 URL（私有空间签名，公有空间同样适用）。
@@ -362,7 +396,8 @@ func (c *QiniuClient) PresignUpload(ctx context.Context, remotePath string, opts
 //
 // 说明：
 //   - ResponseContentDisposition 通过 attname 查询参数实现，仅取其中的 filename 值；
-//   - ResponseContentType 与 ResponseCacheControl 七牛云普通下载不支持，按接口约定忽略。
+//   - ResponseContentType 与 ResponseCacheControl 七牛云普通下载不支持，
+//     显式传入时返回包装了 ErrOptionUnsupported 的错误，不做静默降级。
 //
 // 使用示例：
 //
@@ -378,12 +413,17 @@ func (c *QiniuClient) PresignGet(ctx context.Context, remotePath string, opts *P
 	}
 
 	if c.downloadDomain == "" {
-		return "", nil, &Error{Op: "PresignGet", Err: errors.New("七牛云下载域名未配置（QiniuStruct.DownloadDomain），无法生成预签名下载 URL")}
+		return "", nil, &Error{Op: "PresignGet", Err: fmt.Errorf("%w: 七牛云下载域名未配置（QiniuStruct.DownloadDomain），无法生成预签名下载 URL", ErrCapabilityUnavailable)}
 	}
 
 	expires := defaultPresignExpires
 	query := url.Values{}
 	if opts != nil {
+		// 七牛云普通下载不支持响应头覆盖参数，显式传入时报错而非静默忽略；
+		// 调用方可先通过 Capabilities()/文档确认平台差异再决定是否传这些选项
+		if opts.ResponseContentType != "" || opts.ResponseCacheControl != "" {
+			return "", nil, &Error{Op: "PresignGet", Err: fmt.Errorf("%w: 七牛云下载不支持 ResponseContentType 与 ResponseCacheControl（PresignDownloadOptions）", ErrOptionUnsupported)}
+		}
 		if opts.Expires > 0 {
 			expires = opts.Expires
 		}
@@ -392,7 +432,7 @@ func (c *QiniuClient) PresignGet(ctx context.Context, remotePath string, opts *P
 				query.Set("attname", filename)
 			}
 		}
-		// ResponseContentType / ResponseCacheControl 七牛云普通下载不支持，按接口约定忽略
+		// ResponseContentType / ResponseCacheControl 已在上方显式报错（ErrOptionUnsupported）
 	}
 
 	u, err := c.buildPrivateURL(remotePath, query, expires)
@@ -509,10 +549,10 @@ func (c *QiniuClient) OpenDownload(ctx context.Context, remotePath string, opts 
 //
 // 返回值：
 //   - string: 带签名的下载 URL
-//   - error: 下载域名未配置时返回错误
+//   - error: 下载域名未配置时返回包装了 ErrCapabilityUnavailable 的错误
 func (c *QiniuClient) buildPrivateURL(remotePath string, query url.Values, ttl time.Duration) (string, error) {
 	if c.downloadDomain == "" {
-		return "", errors.New("七牛云下载域名未配置（QiniuStruct.DownloadDomain）")
+		return "", fmt.Errorf("%w: 七牛云下载域名未配置（QiniuStruct.DownloadDomain）", ErrCapabilityUnavailable)
 	}
 	deadline := time.Now().Add(ttl).Unix()
 	return storage.MakePrivateURLv2WithQuery(c.mac, c.downloadDomain, remotePath, query, deadline), nil

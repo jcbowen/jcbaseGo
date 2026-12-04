@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/credentials"
@@ -197,6 +198,25 @@ func (c *OSSClient) Close() error {
 	return nil
 }
 
+// Capabilities 实现了 CapabilityReporter 接口，返回 OSS 客户端的能力矩阵。
+// OSS 全量支持 CRUD 与全部可选能力，且无配置级可用性限制。
+//
+// 返回值：
+//   - CapabilitySet: 当前实例的能力矩阵
+func (c *OSSClient) Capabilities() CapabilitySet {
+	return CapabilitySet{
+		Upload:          capSupported(),
+		Download:        capSupported(),
+		Delete:          capSupported(),
+		List:            capSupported(),
+		PresignUpload:   capSupported(),
+		PresignDownload: capSupported(),
+		ObjectExists:    capSupported(),
+		ObjectMeta:      capSupported(),
+		StreamDownload:  capSupported(),
+	}
+}
+
 // Exists 判断指定对象是否已存在于OSS中。
 // 底层使用 HeadObject，只取对象元信息不下载内容，开销较低。
 // 参数：
@@ -234,36 +254,40 @@ func (c *OSSClient) Exists(ctx context.Context, remotePath string) (bool, error)
 	return false, &Error{Op: "Exists", Err: err}
 }
 
-// PresignUpload 生成用于上传指定对象的预签名 URL（OSS 为 V4 签名 OSS4-HMAC-SHA256）。
-// - remotePath: 对象在存储桶中的路径（Key）。
-// - opts: 预签名选项，nil 时表示使用默认选项（仅签名 bucket 与 key，默认有效期 10 分钟）。
+// GetUploadPlan 生成用于上传指定对象的自描述直传计划（put-url 模式，OSS 为 V4 签名 OSS4-HMAC-SHA256）。
+// 客户端需按 plan.Method（PUT）原样携带 plan.Headers 将文件体上传至 plan.URL。
+//
+// 参数：
+//   - ctx context.Context: 上下文
+//   - remotePath string: 对象在存储桶中的路径（Key）
+//   - opts *PresignOptions: 预签名选项，nil 时表示使用默认选项（仅签名 bucket 与 key，默认有效期 10 分钟）
+//
 // 返回值：
-//   - string: 预签名 URL。
-//   - map[string]string: 需要在上传请求中携带的已签名请求头。
-//   - error: 生成过程中出现的错误。
+//   - *UploadPlan: 自描述上传计划（Mode=put-url），恒为非 nil（出错时为 nil）
+//   - error: 生成过程中出现的错误
 //
 // 签名契约（浏览器直传必读）：
 //
-//  1. 客户端发起 PUT 时必须原样携带返回的 SignedHeaders（键名与值都不能改），
+//  1. 客户端发起 PUT 时必须原样携带 plan.Headers 中的 SignedHeaders（键名与值都不能改），
 //     且不得额外出现任何被签名的头。被签名的头缺失或值不一致，OSS 会返回 403
 //     SignatureDoesNotMatch；未被签名的头（如 Accept、Origin）不影响校验。
 //
 //  2. opts.ContentType 为空时 Content-Type 不参与签名，此时若客户端是浏览器 fetch
 //     且 body 为带 type 的 Blob/File，浏览器会自动补发一个未签名的 Content-Type 头，
 //     同样触发 403 SignatureDoesNotMatch。规避方式二选一：
-//     - 签发时显式传入 ContentType 并将返回的 SignedHeaders 交由前端原样携带
+//     - 签发时显式传入 ContentType 并将 plan.Headers 交由前端原样携带
 //     （fetch/XHR 显式设置该头后浏览器不再自动补）；
 //     - 或保证上传 body 为无 type 的 Blob（浏览器不自动补头）。
 //
 // 使用示例：
 //
-//	url, headers, err := client.PresignUpload(ctx, "images/2026/08/xxx.png",
+//	plan, err := client.GetUploadPlan(ctx, "images/2026/08/xxx.png",
 //		&PresignOptions{Expires: 10 * time.Minute, ContentType: "image/jpeg"})
-//	// 前端：fetch(url, { method: "PUT", headers, body: file }) —— headers 原样透传
-func (c *OSSClient) PresignUpload(ctx context.Context, remotePath string, opts *PresignOptions) (string, map[string]string, error) {
+//	// 前端：fetch(plan.URL, { method: plan.Method, headers: plan.Headers, body: file })
+func (c *OSSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *PresignOptions) (*UploadPlan, error) {
 	select {
 	case <-ctx.Done():
-		return "", nil, &Error{Op: "PresignUpload", Err: ctx.Err()}
+		return nil, &Error{Op: "GetUploadPlan", Err: ctx.Err()}
 	default:
 	}
 
@@ -287,7 +311,7 @@ func (c *OSSClient) PresignUpload(ctx context.Context, remotePath string, opts *
 
 	result, err := c.client.Presign(ctx, req, oss.PresignExpires(expires))
 	if err != nil {
-		return "", nil, &Error{Op: "PresignUpload", Err: err}
+		return nil, &Error{Op: "GetUploadPlan", Err: err}
 	}
 
 	headers := result.SignedHeaders
@@ -295,7 +319,25 @@ func (c *OSSClient) PresignUpload(ctx context.Context, remotePath string, opts *
 		headers = make(map[string]string)
 	}
 
-	return result.URL, headers, nil
+	return &UploadPlan{
+		Mode:      UploadModePutURL,
+		Method:    http.MethodPut,
+		URL:       result.URL,
+		Headers:   headers,
+		ExpiresAt: time.Now().Add(expires),
+	}, nil
+}
+
+// PresignUpload 生成用于上传指定对象的预签名三元组（URL + 已签名请求头）。
+//
+// Deprecated: 请使用 GetUploadPlan 获取自描述上传计划，调用方无需再按存储类型
+// 解释返回的 map 语义。本方法保留以兼容旧 PresignUploader 路径。
+func (c *OSSClient) PresignUpload(ctx context.Context, remotePath string, opts *PresignOptions) (string, map[string]string, error) {
+	plan, err := c.GetUploadPlan(ctx, remotePath, opts)
+	if err != nil {
+		return "", nil, err
+	}
+	return plan.URL, plan.Headers, nil
 }
 
 // PresignGet 生成用于下载指定对象的预签名 URL。

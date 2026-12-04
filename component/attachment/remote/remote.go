@@ -37,7 +37,27 @@ func (e *Error) Unwrap() error {
 	return e.Err
 }
 
+// 错误语义三件套：区分「平台不支持」「配置不完整暂不可用」「显式选项不支持」三种情况，
+// 调用方通过 errors.Is 细分处理，替代原先用一个哨兵错误表达所有能力缺失的做法。
+var (
+	// ErrCapabilityUnsupported 表示当前存储类型在协议层面不支持该能力
+	// （如 FTP/SFTP 不支持预签名），换存储类型或绕过统一接口才能解决。
+	ErrCapabilityUnsupported = errors.New("capability not supported by this storage type")
+
+	// ErrCapabilityUnavailable 表示平台支持该能力，但当前实例配置不完整导致暂不可用
+	// （如七牛云未配置 DownloadDomain）。补齐配置后即可恢复。
+	ErrCapabilityUnavailable = errors.New("capability unavailable due to incomplete configuration")
+
+	// ErrOptionUnsupported 表示存储类型支持该操作，但不支持调用方显式传入的某个选项
+	// （如七牛云下载不支持 ResponseContentType）。此时操作不会静默降级，而是直接报错。
+	ErrOptionUnsupported = errors.New("option not supported by this storage type")
+)
+
 // ErrPresignNotSupported 表示当前存储类型不支持预签名上传。
+//
+// Deprecated: 新代码请使用 ErrCapabilityUnsupported（能力缺失）与
+// ErrCapabilityUnavailable（配置不完整）细分表达。本哨兵仅为兼容旧
+// Attachment.GetPresignURL 三元组路径而保留。
 var ErrPresignNotSupported = errors.New("current storage type does not support presigned upload")
 
 // ErrObjectNotFound 表示远程对象不存在。
@@ -175,6 +195,10 @@ type Client interface {
 
 // PresignUploader 定义了支持预签名上传的存储类型需要实现的接口。
 // 注意：该接口是可选的，FTP/SFTP 等不支持预签名 URL 的存储类型无需实现。
+//
+// Deprecated: 返回的三元组无法自描述上传协议（OSS/COS 是 PUT+请求头，
+// 七牛是 POST+表单字段），调用方需按存储类型分别解释。新代码请使用
+// UploadPlanner.GetUploadPlan，按返回的 UploadPlan.Mode 统一执行直传。
 type PresignUploader interface {
 	// PresignUpload 生成用于上传指定对象的预签名 URL。
 	// - remotePath: 对象在存储桶中的路径（Key）。
@@ -184,6 +208,52 @@ type PresignUploader interface {
 	//   - map[string]string: 需要在上传请求中携带的已签名请求头。
 	//   - error: 生成过程中出现的错误。
 	PresignUpload(ctx context.Context, remotePath string, opts *PresignOptions) (string, map[string]string, error)
+}
+
+// UploadMode 标识客户端直传的上传协议模式。
+type UploadMode string
+
+// 上传协议模式常量。
+const (
+	// UploadModePutURL 预签名 PUT 模式：客户端按 plan.Method（PUT）携带
+	// plan.Headers 将文件体直接请求到 plan.URL（OSS/COS）。
+	UploadModePutURL UploadMode = "put-url"
+
+	// UploadModeFormToken 表单凭证模式：客户端以 multipart/form-data 将
+	// plan.FormFields 与文件字段 plan.FileField 一并 POST 到 plan.URL（七牛云）。
+	UploadModeFormToken UploadMode = "form-token"
+)
+
+// UploadPlan 自描述的客户端直传上传计划。
+// 调用方只需按 Mode 分流执行，无需感知具体存储类型：
+//
+//	switch plan.Mode {
+//	case remote.UploadModePutURL:
+//		// PUT plan.URL，原样携带 plan.Headers，body 为文件内容
+//	case remote.UploadModeFormToken:
+//		// multipart POST plan.URL，逐个写入 plan.FormFields，文件字段为 plan.FileField
+//	}
+type UploadPlan struct {
+	Mode       UploadMode        // 上传协议模式
+	Method     string            // HTTP 方法：put-url 模式为 PUT，form-token 模式为 POST
+	URL        string            // 上传目标 URL
+	Headers    map[string]string // put-url 模式需原样携带的已签名请求头；form-token 模式为空
+	FormFields map[string]string // form-token 模式需随表单携带的字段（含 token/key/元数据）；put-url 模式为空
+	FileField  string            // form-token 模式的文件字段名（恒为 file）；put-url 模式为空
+	ExpiresAt  time.Time         // 签名/凭证到期时间，调用方应在到期前完成上传
+}
+
+// UploadPlanner 定义了支持自描述直传计划的存储类型需要实现的接口。
+// 是 PresignUploader 的升级替代：返回值自带协议模式，调用方无需按
+// 存储类型分别解释返回的 map 语义。
+type UploadPlanner interface {
+	// GetUploadPlan 生成指定对象的自描述直传计划。
+	// - remotePath: 对象在存储桶中的路径（Key）。
+	// - opts: 预签名选项，nil 时表示使用默认选项。
+	// 返回值：
+	//   - *UploadPlan: 上传计划，恒为非 nil（出错时返回 nil）。
+	//   - error: 生成过程中出现的错误。
+	GetUploadPlan(ctx context.Context, remotePath string, opts *PresignOptions) (*UploadPlan, error)
 }
 
 // ObjectExister 定义了支持对象存在性探测的存储类型需要实现的接口。
