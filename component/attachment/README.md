@@ -722,8 +722,35 @@ qiniuClient, err := remote.NewQiniuClient(remote.QiniuConfig(qiniuConfig))
 // 直接使用 storage.FormUploader / BucketManager 等平台原生能力
 ```
 
-构造函数均已导出（`NewOSSClient` / `NewCOSClient` / `NewQiniuClient` / `NewFTPClient` / `NewSFTPClient`），
+构造函数均已导出（`NewOSSClient` / `NewCOSClient` / `NewQiniuClient` / `NewFTPClient` /
+`NewSFTPClient` / `NewSelfHostClient`），
 具体客户端类型同时实现了统一 `Client` 接口与各可选能力接口，可与统一入口混用。
+
+#### 可选能力接口总表
+
+统一 `Client` 接口覆盖基础 CRUD；其余能力以「可选接口 + 类型断言」的方式按需探测。
+`Attachment` 层方法（`att.GetUploadPlan` 等）内部已完成断言分流，业务端通常无需直接断言；
+需要脱离统一入口单独使用某项能力时，按下表取用：
+
+| 可选接口 | 核心方法 | 实现方 | 探测 / 调用方式 | 文档章节 |
+| --- | --- | --- | --- | --- |
+| `CapabilityReporter` | `Capabilities()` | 全部存储客户端 | 类型断言；配合 `RequireCapabilities` 做启动期校验 | 能力自省与启动校验 |
+| `UploadPlanner` | `GetUploadPlan` | oss / cos / qiniu / selfhost | `att.GetUploadPlan` 或类型断言 | 客户端直传（UploadPlan，推荐） |
+| `PresignUploader`（Deprecated） | `PresignUpload` | oss / cos / qiniu / selfhost | 仅旧代码兼容，新代码改用 `UploadPlanner` | 预签名上传（旧三元组接口） |
+| `PresignDownloader` | `PresignGet` | oss / cos / qiniu / selfhost | `att.GetPresignDownloadURL` 或类型断言 | 预签名下载 |
+| `ObjectExister` | `Exists` | oss / cos / qiniu / selfhost | `att.ObjectExists` 或类型断言 | 对象存在性检测 |
+| `ObjectMetaReader` | `HeadObjectMeta` | oss / cos / qiniu / selfhost | `att.HeadObjectMeta` 或类型断言 | 对象元信息与流式下载 |
+| `StreamDownloader` | `OpenDownload` | oss / cos / qiniu / selfhost（FTP/SFTP 不支持） | `att.OpenDownload` 或类型断言 | 对象元信息与流式下载 |
+| `SeekDownloader`（逃生舱能力，不进能力矩阵） | `OpenSeekDownload` | 仅 selfhost | 仅类型断言探测 | 上文 SeekDownloader 小节 |
+| `PublicDownloadReporter`（部署配置语义，不进能力矩阵） | `PublicDownloadEnabled()` | 仅 selfhost（透出 `Public` 配置） | 仅类型断言探测（网关内部即此方式） | 公有/私有双模式（Public） |
+
+说明：
+
+- 「不进能力矩阵」的两类接口与平台/配置强绑定（SeekDownloader 仅本地文件天然满足；
+  PublicDownloadReporter 是部署期配置开关），不存在「配置残缺导致不可用」的中间态，
+  故不参与 `CapabilitySet` 与 `RequireCapabilities` 校验；其余接口在能力矩阵中均有对应能力项。
+- 类型断言失败（`ok == false`）表示当前存储平台不具备该能力，调用方应走统一入口的
+  降级或错误路径（统一入口返回包装 `remote.ErrCapabilityUnsupported` 的错误），不应强行调用。
 
 `SeekDownloader` 同样属于逃生舱类能力：仅本地文件类存储（selfhost）天然满足 `io.ReadSeekCloser`
 语义（HTTP 响应流不可回退），因此**不在 `Capabilities()` 能力矩阵中登记**，调用方通过类型断言探测：
