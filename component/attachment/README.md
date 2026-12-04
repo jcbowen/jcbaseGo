@@ -395,7 +395,6 @@ func main() {
 | 对象存在性探测 | ✅ | ✅ | ✅ | ✅ | ❌（按存在处理） |
 | 元信息读取 | ✅ | ✅ | ✅ | ✅ | ❌ |
 | 流式下载 | ✅ | ✅ | ✅（依赖 DownloadDomain） | ✅（支持 Range） | ❌ |
-| 可 Seek 下载（SeekDownloader） | ❌（HTTP 流不可 Seek） | ❌（HTTP 流不可 Seek） | ❌（HTTP 流不可 Seek） | ✅（网关走 ServeContent） | ❌ |
 | 能力自省（Capabilities） | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 注意：七牛云的一次性下载（`Download`）、预签名下载与流式下载均依赖绑定到空间的 `DownloadDomain`。
@@ -726,6 +725,19 @@ qiniuClient, err := remote.NewQiniuClient(remote.QiniuConfig(qiniuConfig))
 构造函数均已导出（`NewOSSClient` / `NewCOSClient` / `NewQiniuClient` / `NewFTPClient` / `NewSFTPClient`），
 具体客户端类型同时实现了统一 `Client` 接口与各可选能力接口，可与统一入口混用。
 
+`SeekDownloader` 同样属于逃生舱类能力：仅本地文件类存储（selfhost）天然满足 `io.ReadSeekCloser`
+语义（HTTP 响应流不可回退），因此**不在 `Capabilities()` 能力矩阵中登记**，调用方通过类型断言探测：
+
+```go
+if seeker, ok := client.(remote.SeekDownloader); ok {
+    reader, err := seeker.OpenSeekDownload(ctx, "videos/a.mp4")
+    // 可随机定位的流：可直接交给 http.ServeContent、媒体解析器等需要 ReadSeeker 的 API
+}
+```
+
+签名网关内部正是这样使用该能力：selfhost 走 `SeekDownloader + http.ServeContent`
+（完整处理 Range/206/条件请求），不可 Seek 的平台自动降级到 StreamDownloader / 全量下载路径。
+
 ### 对象存在性检测
 
 预签名上传存在「客户端拿到 URL 却未真正上传」的情况，因此秒传命中时需要校验对象是否真实存在：
@@ -856,6 +868,7 @@ config := jcbaseGo.SelfHostedStruct{
     MaxExpires:    time.Hour,                      // 签名最大有效期，零为 24 小时
     MaxUploadSize: 10 << 20,                       // 上传上限 10MB，零表示不限制
     PathPrefix:    "/attachments/",                // 网关挂载前缀
+    Public:        false,                          // 公有下载模式，默认 false（私有）
 }
 client, err := remote.NewSelfHostClient(remote.SelfHostConfig(config))
 ```
@@ -888,13 +901,38 @@ plan, err := att.GetUploadPlan(ctx, "images/a.png", nil)
 前端：`fetch(plan.URL, { method: plan.Method, headers: plan.Headers, body: file })`。
 网关侧用 `http.MaxBytesReader` 二次强制上限，超限返回 413。
 
-预签名下载：`att.GetPresignDownloadURL(ctx, key, opts)` 返回带签名的 GET URL；`ResponseContentDisposition` / `ResponseContentType` / `ResponseCacheControl` 会签进 token，由网关设置响应头。
+预签名下载：`att.GetPresignDownloadURL(ctx, key, opts)` 返回带签名的 GET URL；`ResponseContentDisposition` / `ResponseContentType` / `ResponseCacheControl` 会签进 token，由网关设置响应头。公有模式不影响签名链接，两者可并存使用。
 
-**⚠️ selfhost 下禁用 `toMedia` 拼接访问 URL**：attachment 层为兼容旧代码会把 selfhost 的
-`VisitDomain` 设为 `BaseURL`，因此 `att.ToMedia(...)` 拼出的 URL 是 `BaseURL + 相对路径`——
-它既不含 `/attachments/` 网关前缀，也不携带 token，访问必然被网关以 401 拒绝。
-selfhost 场景获取访问链接**只能用 `GetPresignDownloadURL`**（或 `GetUploadPlan`），
-不要把 toMedia 的返回值用于 selfhost 存储。
+### 公有/私有双模式（Public）
+
+selfhost 对齐 OSS 的访问模型，支持公有/私有两种模式，由 `SelfHostedStruct.Public` 配置决定：
+
+| 模式 | 下载访问 | 上传/删除 | ToMedia |
+| --- | --- | --- | --- |
+| 私有（默认，`Public: false`） | 必须携带签名 token，匿名请求 401 | 强制验签 | ❌ 不可用，调用即 panic（fail-fast） |
+| 公有（`Public: true`） | GET/HEAD 免 token 匿名访问 | **仍强制验签**，不受 Public 影响 | ✅ 拼接 `BaseURL + PathPrefix + key`（免 token） |
+
+```go
+config := jcbaseGo.SelfHostedStruct{
+    RootDir: "/data/attachments", BaseURL: "https://cdn.example.com/",
+    Secret: "replace-with-random-32-bytes", Public: true, // 开启公有下载
+}
+att.ToMedia("images/a.png") // => https://cdn.example.com/attachments/images/a.png
+```
+
+注意：
+
+- 公有只放宽「读」（GET/HEAD），写操作（PUT/DELETE）始终要求签名，网关据此探测客户端的
+  `remote.PublicDownloadReporter` 接口；
+- 需要覆盖下载响应头（文件名、Content-Type）或更强控制时，公有模式下仍应使用签名链接；
+- 私有模式下获取访问链接**只能用 `GetPresignDownloadURL`**（或 `GetUploadPlan`）。
+
+**⚠️ selfhost 下 `ToMedia` 的行为按 Public 分支**：
+
+- `Public: true`：正常拼接免签名的公有访问 URL（域名取 `VisitDomain`，默认回退 `BaseURL`；
+  前缀取 `PathPrefix`，默认 `/attachments/`）；
+- `Public: false` 或未传 `SelfHostedStruct` 形态的 `RemoteConfig`：**直接 panic（fail-fast）**——
+  此时拼出的 URL 既不含网关前缀也不携带 token，必然被网关以 401 拒绝，组件不做静默降级。
 
 ### 安全说明
 

@@ -136,6 +136,10 @@ type SelfHostedStruct struct {
 	MaxUploadSize int64 `json:"max_upload_size,omitempty" ini:"max_upload_size,omitempty" default:"0"`
 	// 网关挂载路径前缀，默认 /attachments/；用于拼接签名 URL 与校验请求路径。
 	PathPrefix string `json:"path_prefix,omitempty" ini:"path_prefix,omitempty" default:"/attachments/"`
+	// 公有下载模式：开启后网关允许 GET/HEAD 免 token 匿名下载（对齐 OSS 公有桶语义），
+	// PUT/DELETE 仍强制验签；ToMedia 可据此拼接免签名的公有访问 URL。
+	// 默认 false（完全私有，所有下载必须携带签名 token，ToMedia 不可用）。
+	Public bool `json:"public,omitempty" ini:"public,omitempty" default:"false"`
 
 	// 自定义附件访问域名(非平台配置，供程序调用，非必填，一定以"/"结尾)
 	CustomizeVisitDomain string `json:"customize_visit_domain,omitempty" ini:"customize_visit_domain,omitempty" default:""`

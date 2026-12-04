@@ -20,7 +20,6 @@ const (
 	CapabilityObjectExists    Capability = "object-exists"    // 对象存在性探测（ObjectExister）
 	CapabilityObjectMeta      Capability = "object-meta"      // 对象元信息读取（ObjectMetaReader）
 	CapabilityStreamDownload  Capability = "stream-download"  // 流式下载（StreamDownloader）
-	CapabilitySeekDownload    Capability = "seek-download"    // 可 Seek 下载（SeekDownloader）
 )
 
 // CapabilityStatus 描述单个能力的状态。
@@ -46,7 +45,6 @@ type CapabilitySet struct {
 	ObjectExists    CapabilityStatus // 对象存在性探测
 	ObjectMeta      CapabilityStatus // 对象元信息读取
 	StreamDownload  CapabilityStatus // 流式下载
-	SeekDownload    CapabilityStatus // 可 Seek 下载（返回 io.ReadSeekCloser）
 }
 
 // status 按能力标识取出对应状态。
@@ -77,8 +75,6 @@ func (s CapabilitySet) status(c Capability) (CapabilityStatus, bool) {
 		return s.ObjectMeta, true
 	case CapabilityStreamDownload:
 		return s.StreamDownload, true
-	case CapabilitySeekDownload:
-		return s.SeekDownload, true
 	default:
 		return CapabilityStatus{}, false
 	}

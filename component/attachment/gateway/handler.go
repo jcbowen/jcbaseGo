@@ -109,19 +109,33 @@ func NewHandler(client remote.Client, signer *sign.Signer, opts ...Option) (http
 }
 
 // ServeHTTP 处理签名上传（PUT）、下载（GET/HEAD）与删除（DELETE）请求。
+// 客户端开启公有下载（PublicDownloadReporter 且 PublicDownloadEnabled() 为 true）时，
+// GET/HEAD 允许无 token 匿名访问；PUT/DELETE 不受影响，始终强制验签。
 //
 // 参数：
 //   - w http.ResponseWriter: 响应写入器
-//   - r *http.Request: 请求，查询参数 token 为签名 token
+//   - r *http.Request: 请求，查询参数 token 为签名 token（公有下载模式下可省略）
 //
 // 返回值：
 //   - 无；错误通过 HTTP 状态码与文本响应返回，不泄露签名细节
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("token")
+
+	// 公有下载分支：无 token 的 GET/HEAD 走匿名下载，使用空载荷（无响应头覆盖项）。
 	if token == "" {
+		if h.publicDownload() && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			key, err := h.objectKey(r.URL.Path)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid object key")
+				return
+			}
+			h.handleDownload(w, r, sign.Payload{}, key, r.Method == http.MethodHead)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "missing token")
 		return
 	}
+
 	payload, err := h.signer.Verify(token)
 	if err != nil {
 		switch {
@@ -160,6 +174,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+// publicDownload 探测客户端是否开启公有下载（免 token 读）。
+// 经 remote.PublicDownloadReporter 类型断言实现，客户端未实现或未开启时返回 false。
+//
+// 返回值：
+//   - bool: 客户端实现 PublicDownloadReporter 且开启时为 true
+func (h *Handler) publicDownload() bool {
+	reporter, ok := h.client.(remote.PublicDownloadReporter)
+	return ok && reporter.PublicDownloadEnabled()
 }
 
 // objectKey 从请求路径中提取对象键，并校验其位于网关前缀之下。

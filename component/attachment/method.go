@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/jcbowen/jcbaseGo"
 )
 
 // attachmentFileTypes 附件类型目录候选名，与 PHP 端对齐：File.php 上传目录为 {$type}s/（复数形式），
@@ -24,6 +26,8 @@ const defaultLocalDir = "attachment"
 //
 // 异常：
 //   - 若 args 中类型不匹配，则使用默认值，避免因强制类型转换导致 panic
+//   - selfhost 存储：未传 SelfHostedStruct 形态的 RemoteConfig、或 Public 未开启时，
+//     直接 panic（fail-fast）——此时拼出的 URL 必被签名网关以 401 拒绝，禁止静默产出坏链接
 //
 // 示例：
 //
@@ -31,9 +35,7 @@ const defaultLocalDir = "attachment"
 //	att.ToMedia("images/avatar.png") => "https://cdn.host/images/avatar.png" // 远程存储：仅补全访问域名
 //	att.ToMedia("static/js/app.js") => "https://host/static/js/app.js" // 含 static/ 的资源：从 static/ 处拼接本地域名
 //	att.ToMedia("https://host/uploads/images/avatar.png") => "https://cdn.host/images/avatar.png" // 本地完整 URL 重组（远程存储时切换到远程域名）
-//
-// ⚠️ selfhost 存储类型不适用本方法：ToMedia 拼出的 URL 无网关前缀也无签名 token，
-// 会被签名网关以 401 拒绝。selfhost 场景必须使用 GetPresignDownloadURL / GetUploadPlan。
+//	att.ToMedia("images/a.png") => "https://cdn.example.com/attachments/images/a.png" // selfhost + Public：域名 + 网关前缀 + 相对路径（免 token）
 func (a *Attachment) ToMedia(src string, args ...interface{}) string {
 	isLocal := false // 是否强制使用本地附件域名
 	isCache := true  // 是否启用缓存，false 时在路径尾部追加 ?v= 时间戳以绕过缓存
@@ -54,6 +56,11 @@ func (a *Attachment) ToMedia(src string, args ...interface{}) string {
 	}
 	if !isCache {
 		src += "?v=" + time.Now().Format("20060102150405")
+	}
+
+	// selfhost 存储：访问模型与「静态域名直拼」不同，单独走公有 URL 拼接分支
+	if a.BaseConfig != nil && a.BaseConfig.StorageType == "selfhost" {
+		return a.selfHostMedia(src)
 	}
 
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
@@ -86,6 +93,52 @@ func (a *Attachment) ToMedia(src string, args ...interface{}) string {
 	}
 
 	return src
+}
+
+// selfHostMedia 处理 selfhost 存储类型下 ToMedia 的 URL 拼接分支。
+// 仅当 SelfHostedStruct.Public 开启时拼接免 token 的公有访问 URL（域名 + 网关前缀 + 相对路径，
+// 对齐 OSS 公有桶语义）；未开启或配置缺失时 fail-fast panic，杜绝静默产出必 401 的坏链接。
+//
+// 参数：
+//   - src: 附件路径（相对对象键、static/ 资源路径或已带协议的完整 URL）
+//
+// 返回值：
+//   - 可直接访问的完整 URL
+//
+// 异常：
+//   - RemoteConfig 不是 SelfHostedStruct、Public 未开启或访问域名不可用时 panic
+func (a *Attachment) selfHostMedia(src string) string {
+	// 已是完整 URL：视为最终形态原样返回；协议相对链接对齐主流程语义
+	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+		return src
+	}
+	if strings.HasPrefix(src, "//") {
+		return "http:" + src
+	}
+	// static/ 内部资源由应用自身挂载，不经过签名网关，从 static 段起拼接本地域名
+	if idx := indexOfStaticSegment(src); idx >= 0 {
+		return a.BaseConfig.LocalVisitDomain + src[idx:]
+	}
+
+	conf, ok := a.RemoteConfig.(jcbaseGo.SelfHostedStruct)
+	if !ok {
+		panic("attachment.ToMedia: selfhost 存储必须传入 jcbaseGo.SelfHostedStruct 作为 RemoteConfig；" +
+			"私有模式下获取访问链接请使用 GetPresignDownloadURL")
+	}
+	if !conf.Public {
+		panic("attachment.ToMedia: selfhost 为私有模式（Public=false），拼接的 URL 无签名 token 会被网关 401 拒绝；" +
+			"请开启 SelfHostedStruct.Public 或改用 GetPresignDownloadURL")
+	}
+	if a.BaseConfig.VisitDomain == "" || a.BaseConfig.VisitDomain == "/" {
+		panic("attachment.ToMedia: selfhost 访问域名不可用（VisitDomain 为空），请检查 BaseURL / CustomizeVisitDomain 配置")
+	}
+
+	prefix := conf.PathPrefix
+	if prefix == "" {
+		prefix = "/attachments/"
+	}
+	return strings.TrimRight(a.BaseConfig.VisitDomain, "/") + "/" + strings.Trim(prefix, "/") + "/" +
+		strings.TrimLeft(src, "/")
 }
 
 // stripToLocalRelative 将完整附件 URL 剥离为从类型目录起的相对路径。

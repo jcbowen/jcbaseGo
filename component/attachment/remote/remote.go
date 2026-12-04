@@ -336,8 +336,9 @@ type StreamDownloader interface {
 // SeekDownloader 定义了支持可随机定位下载流的存储类型需要实现的接口。
 // 是 StreamDownloader 的增强补充：返回 io.ReadSeekCloser，可直接交给 http.ServeContent，
 // 由标准库完整处理 Range / 206 / If-Modified-Since / Content-Length，避免各平台手写 HTTP 协议细节。
-// 注意：该接口是可选的，HTTP body 类下载流（COS/OSS/七牛）不满足可 Seek 语义时无需实现，
-// 网关会自动降级到 StreamDownloader / Client.Download 路径。
+// 注意：本接口属于「逃生舱」类平台特有能力，仅本地文件类存储（selfhost）天然满足，
+// 经类型断言探测（client.(SeekDownloader)），不参与 CapabilitySet 能力矩阵与 RequireCapabilities 校验；
+// 网关对不可 Seek 的平台自动降级到 StreamDownloader / Client.Download 路径。
 type SeekDownloader interface {
 	// OpenSeekDownload 打开指定对象的可 Seek 下载流，定位在对象起始位置。
 	// - remotePath: 对象在存储中的相对路径（Key）。
@@ -345,6 +346,14 @@ type SeekDownloader interface {
 	//   - io.ReadSeekCloser: 调用方负责关闭；返回的流 Seek(0, io.SeekStart) 位于对象首字节。
 	//   - error: 对象不存在时返回包装了 ErrObjectNotFound 的错误。
 	OpenSeekDownload(ctx context.Context, remotePath string) (io.ReadSeekCloser, error)
+}
+
+// PublicDownloadReporter 定义了支持公有下载（免签名读取）的存储类型需要实现的接口。
+// 属于部署配置语义：开启后网关允许 GET/HEAD 匿名下载（无 token），
+// PUT/DELETE 等写操作仍强制验签；调用方通过类型断言探测，不参与 CapabilitySet 能力矩阵。
+type PublicDownloadReporter interface {
+	// PublicDownloadEnabled 返回当前实例是否开启公有下载模式。
+	PublicDownloadEnabled() bool
 }
 
 // NewClient 创建一个新的远程存储客户端。

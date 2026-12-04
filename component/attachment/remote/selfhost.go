@@ -257,16 +257,27 @@ func (c *SelfHostClient) List(ctx context.Context, options ListOptions) (ListRes
 //   - error: 恒为 nil
 func (c *SelfHostClient) Close() error { return nil }
 
-// Capabilities 返回自托管客户端的能力矩阵：全部能力均由本地文件系统 + 签名网关提供。
+// Capabilities 返回自托管客户端的能力矩阵：全部矩阵能力均由本地文件系统 + 签名网关提供。
+// 注意：SeekDownloader 属于逃生舱类能力（本地文件天然可 Seek），经类型断言探测，
+// 不在能力矩阵中登记。
 //
 // 返回值：
-//   - CapabilitySet: 全部能力均为支持且可用
+//   - CapabilitySet: 全部矩阵能力均为支持且可用
 func (c *SelfHostClient) Capabilities() CapabilitySet {
 	return CapabilitySet{
 		Upload: capSupported(), Download: capSupported(), Delete: capSupported(), List: capSupported(),
 		PresignUpload: capSupported(), PresignDownload: capSupported(), ObjectExists: capSupported(),
-		ObjectMeta: capSupported(), StreamDownload: capSupported(), SeekDownload: capSupported(),
+		ObjectMeta: capSupported(), StreamDownload: capSupported(),
 	}
+}
+
+// PublicDownloadEnabled 返回是否开启公有下载模式（对应配置 Public）。
+// 开启后网关允许 GET/HEAD 免 token 匿名下载；PUT/DELETE 不受影响，仍强制验签。
+//
+// 返回值：
+//   - bool: SelfHostConfig.Public 为 true 时返回 true
+func (c *SelfHostClient) PublicDownloadEnabled() bool {
+	return c.config.Public
 }
 
 // signExpiry 计算签名过期时间，取 opts.Expires（缺省 10 分钟）并与签名器 maxTTL 钳制。
@@ -368,6 +379,8 @@ func (c *SelfHostClient) PresignUpload(ctx context.Context, remotePath string, o
 }
 
 // PresignGet 生成预签名下载 URL，下载响应头覆盖项均签进 token。
+// 公有下载模式（Public=true）不影响本方法：签名 URL 依然有效，公有只是「免 token 也可访问」，
+// 需要响应头覆盖或更强控制时仍应使用签名链接。
 //
 // 参数：
 //   - ctx context.Context: 上下文

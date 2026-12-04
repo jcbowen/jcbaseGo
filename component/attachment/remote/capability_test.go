@@ -60,7 +60,7 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 		caps := clients[name].(CapabilityReporter).Capabilities()
 		optional := []Capability{
 			CapabilityPresignUpload, CapabilityPresignDownload,
-			CapabilityObjectExists, CapabilityObjectMeta, CapabilityStreamDownload, CapabilitySeekDownload,
+			CapabilityObjectExists, CapabilityObjectMeta, CapabilityStreamDownload,
 		}
 		for _, c := range optional {
 			assertStatus(t, name, caps, c, false, false)
@@ -71,8 +71,8 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 		}
 	}
 
-	// COS/OSS：除 SeekDownload 外的可选能力全部支持且可用
-	// （HTTP 响应流不可 Seek，SeekDownloader 仅 selfhost 实现）
+	// COS/OSS：可选能力全部支持且可用
+	// （SeekDownloader 属逃生舱能力，不进能力矩阵，仅 selfhost 经类型断言实现）
 	for _, name := range []string{string(TypeCOS), string(TypeOSS)} {
 		caps := clients[name].(CapabilityReporter).Capabilities()
 		optional := []Capability{
@@ -82,24 +82,28 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 		for _, c := range optional {
 			assertStatus(t, name, caps, c, true, true)
 		}
-		assertStatus(t, name, caps, CapabilitySeekDownload, false, false)
+		if _, ok := clients[name].(SeekDownloader); ok {
+			t.Errorf("%s should not implement SeekDownloader", name)
+		}
 	}
 
-	// selfhost：可选能力全部支持且可用（本地文件天然可 Seek）
+	// selfhost：可选能力全部支持且可用；SeekDownloader 经类型断言探测（逃生舱能力，不在矩阵中登记）
 	selfHostCaps := clients[string(TypeSelfHost)].(CapabilityReporter).Capabilities()
 	for _, c := range []Capability{
 		CapabilityPresignUpload, CapabilityPresignDownload,
-		CapabilityObjectExists, CapabilityObjectMeta, CapabilityStreamDownload, CapabilitySeekDownload,
+		CapabilityObjectExists, CapabilityObjectMeta, CapabilityStreamDownload,
 	} {
 		assertStatus(t, string(TypeSelfHost), selfHostCaps, c, true, true)
 	}
+	if _, ok := clients[string(TypeSelfHost)].(SeekDownloader); !ok {
+		t.Errorf("selfhost client should implement SeekDownloader (逃生舱能力)")
+	}
 
-	// 七牛（已配置 DownloadDomain）：下载系能力全部可用，SeekDownload 不支持
+	// 七牛（已配置 DownloadDomain）：下载系能力全部可用
 	qiniuCaps := clients[string(TypeQiniu)].(CapabilityReporter).Capabilities()
 	for _, c := range []Capability{CapabilityDownload, CapabilityPresignDownload, CapabilityStreamDownload} {
 		assertStatus(t, string(TypeQiniu), qiniuCaps, c, true, true)
 	}
-	assertStatus(t, string(TypeQiniu), qiniuCaps, CapabilitySeekDownload, false, false)
 
 	// 七牛（未配置 DownloadDomain）：下载系能力「支持但暂不可用」
 	qiniuNoDomain := mustNewClient(t, TypeQiniu, QiniuConfig(jcbaseGo.QiniuStruct{
