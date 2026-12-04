@@ -195,6 +195,16 @@ func (a *Attachment) initConfig() {
 			return
 		}
 		a.BaseConfig.VisitDomain = remoteConf.CustomizeVisitDomain
+	case "selfhost":
+		remoteConf, ok := a.RemoteConfig.(jcbaseGo.SelfHostedStruct)
+		if !ok || remoteConf.BaseURL == "" {
+			log.Println("selfhost配置错误")
+			return
+		}
+		a.BaseConfig.VisitDomain = remoteConf.CustomizeVisitDomain
+		if a.BaseConfig.VisitDomain == "" {
+			a.BaseConfig.VisitDomain = remoteConf.BaseURL
+		}
 	case "ftp":
 		remoteConf, ok := a.RemoteConfig.(jcbaseGo.FTPStruct)
 		if !ok || remoteConf.Address == "" {
@@ -795,6 +805,12 @@ func (a *Attachment) getRemoteClient() (remote.Client, error) {
 			return nil, fmt.Errorf("sftp 远程配置类型错误，当前类型为 %T", a.RemoteConfig)
 		}
 		client, err = remote.NewClient(remote.TypeSFTP, remote.SFTPConfig(config))
+	case remote.TypeSelfHost:
+		config, ok := a.RemoteConfig.(jcbaseGo.SelfHostedStruct)
+		if !ok {
+			return nil, fmt.Errorf("selfhost 远程配置类型错误，当前类型为 %T", a.RemoteConfig)
+		}
+		client, err = remote.NewClient(remote.TypeSelfHost, remote.SelfHostConfig(config))
 	default:
 		return nil, fmt.Errorf("不支持的远程存储类型: %s", a.BaseConfig.StorageType)
 	}

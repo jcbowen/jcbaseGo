@@ -106,7 +106,7 @@ type PushPlusStruct struct {
 
 // AttachmentStruct 附件配置
 type AttachmentStruct struct {
-	StorageType string `json:"storage_type" ini:"storage_type" default:"local"` // 存储类型 local/ftp/sftp/cos/oss/qiniu
+	StorageType string `json:"storage_type" ini:"storage_type" default:"local"` // 存储类型 local/selfhost/ftp/sftp/cos/oss/qiniu
 	LocalDir    string `json:"local_dir" ini:"local_dir" default:"attachment"`  // 本地附件目录，默认为 attachment
 
 	// 附件访问域名
@@ -116,6 +116,29 @@ type AttachmentStruct struct {
 	// 本地附件访问域名，不管是否配置远程附件
 	// 配置后以配置为准，不配置则初始化中自动赋值，一定以"/"结尾
 	LocalVisitDomain string `json:"local_visit_domain" ini:"local_visit_domain" default:"/"`
+}
+
+// SelfHostedStruct 自托管附件（本地文件 + 签名网关）配置。
+// 与 local 模式的区别：local 依赖应用自行静态挂载 LocalDir；selfhost 通过签名 URL
+// 控制访问，应用需挂载 component/attachment/gateway.Handler 或自行验签后转发。
+// 二者可共存，但同一目录不应同时被静态挂载与签名网关暴露，否则签名可被绕过。
+type SelfHostedStruct struct {
+	// 文件根目录，必须是绝对路径（跨平台：POSIX 以 / 开头，Windows 以盘符或 UNC 开头）。
+	// 使用绝对路径避免相对 ./ 随工作目录漂移导致的越权读取。
+	RootDir string `json:"root_dir" ini:"root_dir" default:""`
+	// 对外访问域名（签名 URL 的基地址），如 https://cdn.example.com；必须以 / 结尾。
+	BaseURL string `json:"base_url" ini:"base_url" default:""`
+	// HMAC 签名密钥，建议使用至少 32 字节随机值；为空时客户端构造失败。
+	Secret string `json:"secret" ini:"secret" default:""`
+	// 签名 URL 最大有效期，为零时使用 24 小时；实际签发时还会受客户端上限约束。
+	MaxExpires time.Duration `json:"max_expires,omitempty" ini:"max_expires,omitempty" default:""`
+	// 上传体积上限（字节），零表示不限制；会同时写入签名载荷与 UploadPlan.Headers。
+	MaxUploadSize int64 `json:"max_upload_size,omitempty" ini:"max_upload_size,omitempty" default:"0"`
+	// 网关挂载路径前缀，默认 /attachments/；用于拼接签名 URL 与校验请求路径。
+	PathPrefix string `json:"path_prefix,omitempty" ini:"path_prefix,omitempty" default:"/attachments/"`
+
+	// 自定义附件访问域名(非平台配置，供程序调用，非必填，一定以"/"结尾)
+	CustomizeVisitDomain string `json:"customize_visit_domain,omitempty" ini:"customize_visit_domain,omitempty" default:""`
 }
 
 // OSSStruct oss配置

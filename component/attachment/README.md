@@ -8,9 +8,9 @@ Attachment 组件是一个功能强大的文件附件管理工具，支持多种
 
 ## 功能特性
 
-- **多存储支持**：支持本地存储、腾讯云 COS、阿里云 OSS、七牛云 Kodo、FTP、SFTP
-- **客户端直传**：OSS、COS 与七牛云支持客户端直传，按自描述上传计划（`UploadPlan`）统一执行，服务端不中转数据
-- **预签名下载**：OSS、COS 与七牛云支持生成私有签名下载 URL
+- **多存储支持**：支持本地存储、自托管签名网关（selfhost）、腾讯云 COS、阿里云 OSS、七牛云 Kodo、FTP、SFTP
+- **客户端直传**：OSS、COS、七牛云与 selfhost 支持客户端直传，按自描述上传计划（`UploadPlan`）统一执行，服务端不中转数据
+- **预签名下载**：OSS、COS、七牛云与 selfhost 支持生成私有签名下载 URL
 - **能力自省**：`Capabilities()` 强类型能力矩阵 + `RequireCapabilities` 启动期校验，配置残缺启动即暴露
 - **多种文件类型**：支持图片、音频、视频、办公文件、压缩文件等
 - **灵活配置**：可自定义文件大小限制、允许的文件扩展名
@@ -387,15 +387,15 @@ func main() {
 
 ### 各存储能力对照
 
-| 能力 | OSS | COS | 七牛云 | FTP/SFTP |
-| --- | --- | --- | --- | --- |
-| 上传 / 下载 / 删除 / 列表 | ✅ | ✅ | ✅ | ✅ |
-| 预签名上传（直传计划） | ✅（put-url 模式） | ✅（put-url 模式） | ✅（form-token 模式） | ❌ |
-| 预签名下载 | ✅ | ✅ | ✅（依赖 DownloadDomain） | ❌ |
-| 对象存在性探测 | ✅ | ✅ | ✅ | ❌（按存在处理） |
-| 元信息读取 | ✅ | ✅ | ✅ | ❌ |
-| 流式下载 | ✅ | ✅ | ✅（依赖 DownloadDomain） | ❌ |
-| 能力自省（Capabilities） | ✅ | ✅ | ✅ | ✅ |
+| 能力 | OSS | COS | 七牛云 | selfhost | FTP/SFTP |
+| --- | --- | --- | --- | --- | --- |
+| 上传 / 下载 / 删除 / 列表 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 预签名上传（直传计划） | ✅（put-url 模式） | ✅（put-url 模式） | ✅（form-token 模式） | ✅（put-url，签名网关） | ❌ |
+| 预签名下载 | ✅ | ✅ | ✅（依赖 DownloadDomain） | ✅ | ❌ |
+| 对象存在性探测 | ✅ | ✅ | ✅ | ✅ | ❌（按存在处理） |
+| 元信息读取 | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 流式下载 | ✅ | ✅ | ✅（依赖 DownloadDomain） | ✅（支持 Range） | ❌ |
+| 能力自省（Capabilities） | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 注意：七牛云的一次性下载（`Download`）、预签名下载与流式下载均依赖绑定到空间的 `DownloadDomain`。
 未配置时客户端仍可正常创建（纯上传/管理场景合法），上述三项能力状态为「支持但暂不可用」，
@@ -824,6 +824,74 @@ func main() {
     fmt.Printf("不带缓存时间戳的远程访问 URL: %s\n", remoteURLNoCache)
 }
 ```
+
+## 自托管签名网关（selfhost）
+
+`selfhost` 存储类型用于把自建服务器上的文件以 OSS 式签名 URL 暴露给客户端：文件仍落在本地目录，但访问与上传都由 HMAC 签名控制，服务端不中转文件数据。
+
+### 与 local 模式的边界（务必遵守）
+
+| 模式 | 文件访问方式 | 适用场景 |
+|---|---|---|
+| `local` | 应用自行静态挂载 `LocalDir` 目录 | 公开文件，无需访问控制 |
+| `selfhost` | 签名网关 `/attachments/{key}?token=...` | 私有文件、客户端直传 |
+
+- **不要对同一目录同时启用两种访问方式**：静态挂载会绕过签名，使 token 形同虚设。使用 selfhost 时应关闭静态目录挂载，或将 `LocalDir` 与 `RootDir` 指向不同目录。
+- **`RootDir` 必须是绝对路径**（POSIX 以 `/` 开头，Windows 以盘符或 UNC 开头），避免相对 `./` 随工作目录漂移造成越权读取。
+- `jcbaseGo` 只提供可嵌入组件：不监听端口、不绑定 Web 框架、不读应用配置。应用负责挂载路由、叠加鉴权、注入密钥。
+
+### 服务端配置
+
+```go
+import (
+    "github.com/jcbowen/jcbaseGo"
+    "github.com/jcbowen/jcbaseGo/component/attachment/remote"
+)
+
+config := jcbaseGo.SelfHostedStruct{
+    RootDir:       "/data/attachments",            // 必须绝对路径
+    BaseURL:       "https://cdn.example.com/",     // 对外签名 URL 基地址，以 / 结尾
+    Secret:        "replace-with-random-32-bytes", // HMAC 密钥，至少 32 字节随机值
+    MaxExpires:    time.Hour,                      // 签名最大有效期，零为 24 小时
+    MaxUploadSize: 10 << 20,                       // 上传上限 10MB，零表示不限制
+    PathPrefix:    "/attachments/",                // 网关挂载前缀
+}
+client, err := remote.NewSelfHostClient(remote.SelfHostConfig(config))
+```
+
+### 应用挂载网关（标准库 net/http 示例）
+
+```go
+import "github.com/jcbowen/jcbaseGo/component/attachment/gateway"
+
+handler, err := gateway.NewHandler(client, client.Signer())
+if err != nil { panic(err) }
+http.Handle("/attachments/", handler) // 可在此路由外层叠加应用自己的 Auth 中间件
+```
+
+`client.Signer()` 与签发 URL 使用**同一个签名器实例**，确保密钥与 TTL 不漂移。Gin 等框架可通过 `gin.WrapH(handler)` 挂载。
+
+### 客户端直传与下载
+
+服务端签发后，前端仍按 `UploadPlan.Mode` 统一处理，无需感知存储类型：
+
+```go
+plan, err := att.GetUploadPlan(ctx, "images/a.png", nil)
+// plan.Mode == "put-url"，plan.Method == "PUT"
+// plan.Headers["X-Upload-Max-Bytes"] 为上传体积上限，前端应在发起请求前检查
+```
+
+前端：`fetch(plan.URL, { method: plan.Method, headers: plan.Headers, body: file })`。
+网关侧用 `http.MaxBytesReader` 二次强制上限，超限返回 413。
+
+预签名下载：`att.GetPresignDownloadURL(ctx, key, opts)` 返回带签名的 GET URL；`ResponseContentDisposition` / `ResponseContentType` / `ResponseCacheControl` 会签进 token，由网关设置响应头。
+
+### 安全说明
+
+- 签名覆盖 `op / key / exp / maxBytes / 下载响应头`，使用 HMAC-SHA256 与常量时间比较；篡改任意字段或换密钥均无法通过校验。
+- 过期前同一 URL **可重复使用**：无状态 HMAC 不记录已消费 token，`nonce` 字段仅为协议预留，**不提供防重放能力**。需要一次性链接须在应用层另外实现消费记录。
+- 对象键拒绝绝对路径、反斜杠与 `..` 段，防止路径穿越；网关还要求 URL 路径中的 key 与签名载荷中的 key 完全一致。
+- 超限在签发侧（`UploadPlan.Headers` 前置提示）与网关侧（`MaxBytesReader` 兜底）双重生效。
 
 ## 错误处理
 

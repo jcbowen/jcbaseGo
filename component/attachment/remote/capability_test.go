@@ -18,7 +18,7 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 	sftpConfig, _ := newLocalSFTPConfig(t)
 
 	clients := map[string]Client{
-		string(TypeFTP): mustNewClient(t, TypeFTP, ftpConfig),
+		string(TypeFTP):  mustNewClient(t, TypeFTP, ftpConfig),
 		string(TypeSFTP): mustNewClient(t, TypeSFTP, sftpConfig),
 		string(TypeCOS): mustNewClient(t, TypeCOS, COSConfig(jcbaseGo.COSStruct{
 			Url:       "https://test.cos.ap-guangzhou.myqcloud.com",
@@ -36,6 +36,9 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 			SecretKey:      "test-sk",
 			Bucket:         "test-bucket",
 			DownloadDomain: "https://dl.example.com",
+		})),
+		string(TypeSelfHost): mustNewClient(t, TypeSelfHost, SelfHostConfig(jcbaseGo.SelfHostedStruct{
+			RootDir: t.TempDir(), BaseURL: "https://self.example.com/", Secret: "test-secret",
 		})),
 	}
 
@@ -68,8 +71,8 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 		}
 	}
 
-	// COS/OSS：可选能力全部支持且可用
-	for _, name := range []string{string(TypeCOS), string(TypeOSS)} {
+	// COS/OSS/selfhost：可选能力全部支持且可用
+	for _, name := range []string{string(TypeCOS), string(TypeOSS), string(TypeSelfHost)} {
 		caps := clients[name].(CapabilityReporter).Capabilities()
 		optional := []Capability{
 			CapabilityPresignUpload, CapabilityPresignDownload,

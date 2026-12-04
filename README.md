@@ -10,7 +10,7 @@
 - **🗄️ 数据库 ORM**: MySQL/SQLite 支持，基于 GORM 的抽象层，包含基础模型和 CRUD trait
 - **📧 邮件服务**: 支持 SMTP 邮件发送，HTML/文本邮件，附件支持
 - **📢 消息推送**: PushPlus 推送薄封装，支持群组、多渠道、模板与上下文取消
-- **📁 附件管理**: 本地、FTP、SFTP、OSS、COS、七牛云 Kodo 多种存储方式，含自描述直传计划（UploadPlan）、强类型能力自省与启动期校验
+- **📁 附件管理**: 本地、selfhost 签名网关、FTP、SFTP、OSS、COS、七牛云 Kodo 多种存储方式，含自描述直传计划（UploadPlan）、强类型能力自省与启动期校验
 - **🛠️ 工具函数**: 类型转换、字符串处理、JSON 操作、文件处理、HTTP工具、IP地址处理、SSH密钥管理、单位转换等
 - **💾 缓存支持**: Redis 缓存组件，连接池优化
 - **✅ 数据验证**: 邮箱、手机号、身份证、URL、IP 等验证
@@ -1070,6 +1070,7 @@ resp, err := client.Send(pushplus.Message{
 
 #### 支持的存储类型
 - **本地存储**: 本地文件系统
+- **自托管签名网关（selfhost）**: 本地目录 + HMAC 签名 URL，支持客户端直传与私有下载；详见 `component/attachment/README.md`
 - **FTP**: 标准 FTP 协议
 - **SFTP**: SSH 文件传输协议
 - **阿里云 OSS**: 对象存储服务
