@@ -35,6 +35,11 @@ const (
 
 	// qiniuStatusNotFound 七牛云对象不存在的 HTTP 状态码（file does not exist）
 	qiniuStatusNotFound = 612
+
+	// qiniuListMaxLimit 七牛云列举接口单次返回文件数的上限。
+	// SDK 在客户端强校验 limit ∈ [1, 1000]，不传或超出直接报错且不发请求，
+	// 因此未指定分页数量时需默认取该值，超出时需钳制（其它平台由服务端截断）
+	qiniuListMaxLimit = 1000
 )
 
 // QiniuClient 实现了七牛云 kodo 存储的客户端。
@@ -127,6 +132,8 @@ func (c *QiniuClient) Upload(ctx context.Context, remotePath string, data []byte
 
 // Download 实现了Client接口的Download方法。
 // 统一使用私有下载签名 URL 获取内容，兼容私有空间与公有空间。
+// 注意：与 COS/OSS 走 SDK 凭证下载不同，七牛云下载必须依赖已绑定到空间的
+// DownloadDomain 配置，未配置时本方法返回错误（上传与管理操作不受影响）。
 func (c *QiniuClient) Download(ctx context.Context, remotePath string) ([]byte, error) {
 	select {
 	case <-ctx.Done():
@@ -178,6 +185,8 @@ func (c *QiniuClient) Delete(ctx context.Context, remotePath string) error {
 
 // List 实现了Client接口的List方法。
 // Prefix 为对象键前缀过滤，Marker 为下次列举的起始位置。
+// MaxKeys 未指定或超出范围时按七牛云单次列举上限（1000）处理，
+// 与其它平台的「服务端截断」语义保持一致。
 func (c *QiniuClient) List(ctx context.Context, options ListOptions) (ListResult, error) {
 	select {
 	case <-ctx.Done():
@@ -192,9 +201,15 @@ func (c *QiniuClient) List(ctx context.Context, options ListOptions) (ListResult
 	if options.Marker != "" {
 		opts = append(opts, storage.ListInputOptionsMarker(options.Marker))
 	}
-	if options.MaxKeys > 0 {
-		opts = append(opts, storage.ListInputOptionsLimit(options.MaxKeys))
+
+	// SDK 强校验 limit ∈ [1, 1000]（bucket_list.go），不传或超出直接报错；
+	// 统一接口语义为「未指定则服务端决定单页大小，超出则服务端截断」，
+	// 此处用上限值 1000 等价实现该语义
+	limit := options.MaxKeys
+	if limit <= 0 || limit > qiniuListMaxLimit {
+		limit = qiniuListMaxLimit
 	}
+	opts = append(opts, storage.ListInputOptionsLimit(limit))
 
 	ret, hasNext, err := c.bm.ListFilesWithContext(ctx, c.bucket, opts...)
 	if err != nil {
@@ -291,7 +306,8 @@ func (c *QiniuClient) Exists(ctx context.Context, remotePath string) (bool, erro
 // 说明：
 //   - opts.ContentType 无法像 OSS/COS 那样签入请求头，此处转换为上传策略的
 //     MimeLimit 限制，服务端会校验文件真实 MimeType，不匹配时返回 403；
-//   - 自定义元数据若未使用 x-qn-meta- 前缀，会自动补齐为 x-qn-meta-{key}。
+//   - 自定义元数据若未使用 x-qn-meta- 前缀，会自动补齐为 x-qn-meta-{key}；
+//     七牛云要求元数据字段值非空，空值会被忽略（与 SDK 行为一致）。
 func (c *QiniuClient) PresignUpload(ctx context.Context, remotePath string, opts *PresignOptions) (string, map[string]string, error) {
 	select {
 	case <-ctx.Done():
@@ -318,7 +334,8 @@ func (c *QiniuClient) PresignUpload(ctx context.Context, remotePath string, opts
 		}
 		for key, value := range opts.Metadata {
 			signKey := qiniuMetaKey(key)
-			if signKey == "" {
+			// 七牛云要求 x-qn-meta- 字段值非空（SDK 同样丢弃空值），空值会导致服务端拒绝表单
+			if signKey == "" || value == "" {
 				continue
 			}
 			fields[signKey] = value
@@ -433,6 +450,7 @@ func (c *QiniuClient) HeadObjectMeta(ctx context.Context, remotePath string) (*O
 
 // OpenDownload 打开指定对象的下载流，不在内存中缓存完整对象。
 // 底层通过私有下载签名 URL 发起 HTTP GET，返回的 io.ReadCloser 由调用方负责关闭。
+// 注意：依赖已绑定到空间的 DownloadDomain 配置，未配置时返回错误（同 Download）。
 //
 // 参数：
 //   - ctx context.Context: 上下文，可用于控制请求取消

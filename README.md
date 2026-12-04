@@ -1074,6 +1074,7 @@ resp, err := client.Send(pushplus.Message{
 - **SFTP**: SSH 文件传输协议
 - **阿里云 OSS**: 对象存储服务
 - **腾讯云 COS**: 云对象存储
+- **七牛云 Kodo**: 对象存储服务
 
 #### 文件类型安全
 ```go
@@ -1088,6 +1089,38 @@ allowedTypes := []string{
 // 文件大小限制
 maxSize := 10 * 1024 * 1024 // 10MB
 ```
+
+#### 远程存储：统一接口与逃生舱
+
+`attachment` 对远程存储提供统一入口（`attachment.New` → `remote.NewClient`），跨平台语义一致的能力统一走统一接口消费；各平台特有行为（如七牛的 token+表单直传模型、区域专属上传域名）**推荐绕过统一入口，直接构造具体客户端使用**（逃生舱姿势）：
+
+```go
+import "github.com/jcbowen/jcbaseGo/component/attachment/remote"
+
+// 平台特有行为：直接 new 具体客户端，不经 remote.NewClient
+qiniuClient, err := remote.NewQiniuClient(remote.QiniuConfig{
+    AccessKey:      "your-ak",
+    SecretKey:      "your-sk",
+    Bucket:         "my-bucket",
+    DownloadDomain: "https://dl.example.com", // 七牛 Download/OpenDownload/PresignGet 必填
+})
+```
+
+统一能力对照（可选能力通过类型断言探测，未实现时返回 `remote.ErrPresignNotSupported` 等哨兵错误）：
+
+| 能力 | 可选接口 | attachment 统一入口 |
+|---|---|---|
+| 存在性探测 | `remote.ObjectExister` | `ObjectExists` |
+| 预签名上传 | `remote.PresignUploader` | `GetPresignURL` |
+| 预签名下载 | `remote.PresignDownloader` | `GetPresignDownloadURL` |
+| 流式下载 | `remote.StreamDownloader` | 类型断言后直接调用 |
+| 对象元信息 | `remote.ObjectMetaReader` | 类型断言后直接调用 |
+
+#### 平台能力差异的行为策略
+
+1. **能力缺失 → 显式错误**：平台未实现的可选能力，类型断言失败时返回 `remote.ErrPresignNotSupported` 等哨兵错误，不做静默降级；
+2. **语义降级 → 文档标注**：平台不支持统一参数时（如七牛忽略 `ResponseContentType`、`ResponseCacheControl`），在方法文档中明确说明，不做静默改写；
+3. **隐性前置 → 构造文档明确**：平台特有的前置配置（如七牛 `DownloadDomain`，未配置时 Download / OpenDownload / PresignGet 返回错误），在构造函数与方法文档中标注，运行期报错信息携带配置项名。
 
 ### 💾 缓存支持 (redis/)
 
