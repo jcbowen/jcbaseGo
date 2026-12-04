@@ -392,7 +392,7 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, streamer r
 		total, totalKnown = meta.Size, true
 	}
 	if !totalKnown || start >= total {
-		_ = reader.Close()
+		// reader 由上方 defer 统一关闭，此处不再显式 Close（避免双关闭）
 		fullReader, ok2 := h.openStream(w, r, streamer, key, false, "")
 		if !ok2 {
 			return

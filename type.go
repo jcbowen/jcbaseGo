@@ -180,6 +180,10 @@ type QiniuStruct struct {
 	// 下载域名（预签名下载与流式下载必填），需在七牛控制台绑定到 Bucket，如 https://dl.example.com
 	DownloadDomain string `json:"download_domain" ini:"download_domain" default:""` // 下载域名
 
+	// 直传体积上限（字节），零表示不限制；写入上传策略 FsizeLimit 后由七牛服务端强校验，
+	// 超限上传直接被拒绝（对齐 selfhost MaxUploadSize 语义）
+	MaxUploadSize int64 `json:"max_upload_size,omitempty" ini:"max_upload_size,omitempty" default:"0"` // 直传体积上限（字节），0 不限制
+
 	// 自定义附件访问域名(非平台配置，供程序调用，非必填，一定以"/"结尾)
 	CustomizeVisitDomain string `json:"customize_visit_domain,omitempty" ini:"customize_visit_domain,omitempty" default:""`
 }
@@ -221,6 +225,8 @@ type RepositoryStruct struct {
 
 // DefaultConfigStruct 默认配置信息结构
 // 一般情况下推荐自定义，不想自定义的情况下可以采用默认结构
+// 注意：刻意未纳入 SelfHostedStruct——其 Secret（HMAC 签名密钥）不应落盘到 ini 配置文件，
+// selfhost 配置请通过 Attachment 的 RemoteConfig 字段显式注入
 type DefaultConfigStruct struct {
 	Db         DbStruct         `json:"db" ini:"db"`                 // 数据库配置信息
 	Redis      RedisStruct      `json:"redis" ini:"redis"`           // redis配置信息

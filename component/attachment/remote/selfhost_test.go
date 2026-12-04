@@ -149,3 +149,41 @@ func TestSelfHostClient_FactoryAndAbsRoot(t *testing.T) {
 		t.Fatalf("NewClient returned %T", client)
 	}
 }
+
+func TestParseByteRange(t *testing.T) {
+	tests := []struct {
+		name      string
+		value     string
+		wantStart int64
+		wantEnd   int64
+		wantErr   bool
+	}{
+		{"normal range", "bytes=0-1023", 0, 1023, false},
+		{"offset range", "bytes=100-200", 100, 200, false},
+		{"open ended", "bytes=100-", 100, -1, false},
+		{"single byte", "bytes=0-0", 0, 0, false},
+		{"missing prefix", "items=0-10", 0, 0, true},
+		{"empty start", "bytes=-10", 0, 0, true},
+		{"suffix range rejected", "bytes=-500", 0, 0, true},
+		{"multi range rejected", "bytes=0-10,20-30", 0, 0, true},
+		{"negative start", "bytes=-1-10", 0, 0, true},
+		{"negative end", "bytes=0--1", 0, 0, true},
+		{"non numeric start", "bytes=a-10", 0, 0, true},
+		{"non numeric end", "bytes=0-b", 0, 0, true},
+		// RFC 7233 §2.1：last-byte-pos < first-byte-pos 属语法无效，必须拒绝，
+		// 否则网关降级路径会产出非法 Content-Range 与负数 Content-Length
+		{"reversed range rejected", "bytes=100-50", 0, 0, true},
+		{"equal start end ok", "bytes=50-50", 50, 50, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start, end, err := ParseByteRange(tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseByteRange(%q) error = %v, wantErr %v", tt.value, err, tt.wantErr)
+			}
+			if !tt.wantErr && (start != tt.wantStart || end != tt.wantEnd) {
+				t.Fatalf("ParseByteRange(%q) = (%d, %d), want (%d, %d)", tt.value, start, end, tt.wantStart, tt.wantEnd)
+			}
+		})
+	}
+}

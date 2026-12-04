@@ -51,6 +51,7 @@ type QiniuClient struct {
 	bucket         string
 	uploadHost     string
 	downloadDomain string
+	maxUploadSize  int64
 	httpClient     *http.Client
 }
 
@@ -104,6 +105,7 @@ func NewQiniuClient(config QiniuConfig) (*QiniuClient, error) {
 		bucket:         config.Bucket,
 		uploadHost:     strings.TrimRight(uploadHost, "/"),
 		downloadDomain: strings.TrimRight(downloadDomain, "/"),
+		maxUploadSize:  config.MaxUploadSize,
 		httpClient:     &http.Client{},
 	}, nil
 }
@@ -240,16 +242,16 @@ func (c *QiniuClient) List(ctx context.Context, options ListOptions) (ListResult
 		return ListResult{}, &Error{Op: "List", Err: err}
 	}
 
+	// SDK 契约：成功时 ret 恒非 nil（ListFilesWithContext 在请求前即构造 ret），
+	// 失败时已提前返回错误，无需判空防御
 	var files []FileInfo
-	if ret != nil {
-		for i := range ret.Items {
-			files = append(files, FileInfo{
-				Name:    ret.Items[i].Key,
-				Size:    ret.Items[i].Fsize,
-				ModTime: qiniuPutTimeToTime(ret.Items[i].PutTime),
-				IsDir:   false,
-			})
-		}
+	for i := range ret.Items {
+		files = append(files, FileInfo{
+			Name:    ret.Items[i].Key,
+			Size:    ret.Items[i].Fsize,
+			ModTime: qiniuPutTimeToTime(ret.Items[i].PutTime),
+			IsDir:   false,
+		})
 	}
 
 	return ListResult{
@@ -321,6 +323,8 @@ func (c *QiniuClient) Exists(ctx context.Context, remotePath string) (bool, erro
 // 说明：
 //   - opts.ContentType 无法像 OSS/COS 那样签入请求头，此处转换为上传策略的
 //     MimeLimit 限制，服务端会校验文件真实 MimeType，不匹配时返回 403；
+//   - 直传体积上限由 QiniuStruct.MaxUploadSize 写入上传策略 FsizeLimit（零表示
+//     不限制），超限上传由七牛服务端直接拒绝；
 //   - 自定义元数据若未使用 x-qn-meta- 前缀，会自动补齐为 x-qn-meta-{key}；
 //     七牛云要求元数据字段值非空，空值会被忽略（与 SDK 行为一致）。
 func (c *QiniuClient) GetUploadPlan(ctx context.Context, remotePath string, opts *PresignOptions) (*UploadPlan, error) {
@@ -334,6 +338,9 @@ func (c *QiniuClient) GetUploadPlan(ctx context.Context, remotePath string, opts
 	putPolicy := &storage.PutPolicy{
 		Scope:   fmt.Sprintf("%s:%s", c.bucket, remotePath),
 		Expires: uint64(expires.Seconds()),
+		// 直传体积上限（对齐 selfhost MaxUploadSize 语义）：零值表示不限制，
+		// 非零时由七牛服务端强校验，超限表单上传直接被拒绝
+		FsizeLimit: c.maxUploadSize,
 	}
 
 	// 表单字段（非已签名 HTTP 请求头）

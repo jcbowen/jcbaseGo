@@ -456,6 +456,8 @@ if (plan.mode === "put-url") {
 
 - `opts.ContentType`：OSS/COS 签入请求头；七牛云转换为上传策略的 `mimeLimit` 限制，
   服务端校验文件真实 MimeType，不匹配时返回 403；
+- 直传体积上限：七牛云由 `QiniuStruct.MaxUploadSize` 写入上传策略的 `fsizeLimit`
+  （零表示不限制），超限上传由七牛服务端直接拒绝；OSS/COS 无对等配置；
 - 自定义元数据：COS 自动补齐 `x-cos-meta-` 前缀，七牛云自动补齐 `x-qn-meta-` 前缀
   （空值字段会被丢弃，七牛服务端拒绝空值元数据）；
 - COS 预签名默认签入 Host，客户端必须使用返回的域名上传，不可改写；
@@ -624,7 +626,7 @@ await fetch(url, { method: "POST", body: form });
 七牛云差异说明：
 - `opts.ContentType` 无法签入请求头，组件会将其转换为上传策略的 `mimeLimit` 限制，服务端校验文件真实 MimeType，不匹配时返回 403；
 - 自定义元数据未使用 `x-qn-meta-` 前缀时会自动补齐；
-- 配置使用 `jcbaseGo.QiniuStruct`（AccessKey / SecretKey / Bucket / UploadHost / DownloadDomain），区域无需配置，SDK 会自动探测。
+- 配置使用 `jcbaseGo.QiniuStruct`（AccessKey / SecretKey / Bucket / UploadHost / DownloadDomain / MaxUploadSize），区域无需配置，SDK 会自动探测。
 
 ### 预签名下载（OSS / COS / 七牛云）
 
@@ -915,6 +917,12 @@ http.Handle("/attachments/", handler) // 可在此路由外层叠加应用自己
 
 `client.Signer()` 与签发 URL 使用**同一个签名器实例**，确保密钥与 TTL 不漂移。Gin 等框架可通过 `gin.WrapH(handler)` 挂载。
 
+> **CORS 提示**：网关自身不处理 CORS（OPTIONS 预检会得到 405/401，且响应不带
+> `Access-Control-*` 头）。若前端需要**跨域**直传（浏览器 PUT/POST 到非同源网关地址），
+> 应用必须在网关外层自行包裹 CORS 中间件（如 Gin 的 `cors` 中间件或标准库自写预处理），
+> 放行 `PUT/POST/OPTIONS` 与 `Content-Type` 等请求头；同源直传不受影响。
+> OSS/COS 可在云控制台配置 CORS，网关路径没有对等出口，需应用层自理。
+
 ### 客户端直传与下载
 
 服务端签发后，前端仍按 `UploadPlan.Mode` 统一处理，无需感知存储类型：
@@ -936,7 +944,7 @@ selfhost 对齐 OSS 的访问模型，支持公有/私有两种模式，由 `Sel
 
 | 模式 | 下载访问 | 上传/删除 | ToMedia |
 | --- | --- | --- | --- |
-| 私有（默认，`Public: false`） | 必须携带签名 token，匿名请求 401 | 强制验签 | ❌ 不可用，调用即 panic（fail-fast） |
+| 私有（默认，`Public: false`） | 必须携带签名 token，匿名请求 401 | 强制验签 | ❌ 不可用，降级返回原始路径并记日志 |
 | 公有（`Public: true`） | GET/HEAD 免 token 匿名访问 | **仍强制验签**，不受 Public 影响 | ✅ 拼接 `BaseURL + PathPrefix + key`（免 token） |
 
 ```go
@@ -958,8 +966,10 @@ att.ToMedia("images/a.png") // => https://cdn.example.com/attachments/images/a.p
 
 - `Public: true`：正常拼接免签名的公有访问 URL（域名取 `VisitDomain`，默认回退 `BaseURL`；
   前缀取 `PathPrefix`，默认 `/attachments/`）；
-- `Public: false` 或未传 `SelfHostedStruct` 形态的 `RemoteConfig`：**直接 panic（fail-fast）**——
-  此时拼出的 URL 既不含网关前缀也不携带 token，必然被网关以 401 拒绝，组件不做静默降级。
+- `Public: false` 或未传 `SelfHostedStruct` 形态的 `RemoteConfig`：**降级返回原始 `src` 并记录日志**——
+  此时拼出的 URL 既不含网关前缀也不携带 token，必然被网关以 401 拒绝；组件不 panic
+  （`ToMedia` 常在模板渲染期调用，fail-fast 会打崩整页请求），配置问题通过日志暴露，
+  私有模式获取访问链接请改用 `GetPresignDownloadURL`。
 
 ### 安全说明
 

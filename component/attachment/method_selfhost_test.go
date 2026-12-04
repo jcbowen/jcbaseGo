@@ -63,27 +63,22 @@ func TestToMedia_SelfHostPublic(t *testing.T) {
 	}
 }
 
-// TestToMedia_SelfHostPrivatePanics 验证 selfhost 私有模式下 ToMedia fail-fast panic，
-// 杜绝静默产出无签名、必被网关 401 拒绝的坏链接。
-func TestToMedia_SelfHostPrivatePanics(t *testing.T) {
+// TestToMedia_SelfHostPrivateDegrades 验证 selfhost 私有模式下 ToMedia 降级返回原始路径
+// 且不 panic——私有模式拼出的 URL 无签名、必被网关 401 拒绝，组件以日志告警代替 fail-fast，
+// 避免模板渲染期一处配置失误打崩整页请求。
+func TestToMedia_SelfHostPrivateDegrades(t *testing.T) {
 	// Public=false
 	att := newSelfHostAttachment(t, false, true)
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("ToMedia(private) should panic")
-		}
-	}()
-	_ = att.ToMedia("images/a.png")
+	if got := att.ToMedia("images/a.png"); got != "images/a.png" {
+		t.Fatalf("ToMedia(private) = %q, want degraded raw src", got)
+	}
 }
 
-// TestToMedia_SelfHostMissingConfigPanics 验证 selfhost 未传 SelfHostedStruct 形态的
-// RemoteConfig 时 ToMedia fail-fast panic。
-func TestToMedia_SelfHostMissingConfigPanics(t *testing.T) {
+// TestToMedia_SelfHostMissingConfigDegrades 验证 selfhost 未传 SelfHostedStruct 形态的
+// RemoteConfig 时 ToMedia 降级返回原始路径且不 panic。
+func TestToMedia_SelfHostMissingConfigDegrades(t *testing.T) {
 	att := newSelfHostAttachment(t, true, false)
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("ToMedia(without remote config) should panic")
-		}
-	}()
-	_ = att.ToMedia("images/a.png")
+	if got := att.ToMedia("images/a.png"); got != "images/a.png" {
+		t.Fatalf("ToMedia(without remote config) = %q, want degraded raw src", got)
+	}
 }

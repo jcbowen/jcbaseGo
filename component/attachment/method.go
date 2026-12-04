@@ -1,6 +1,7 @@
 package attachment
 
 import (
+	"log"
 	"net/url"
 	"strings"
 	"time"
@@ -26,8 +27,9 @@ const defaultLocalDir = "attachment"
 //
 // 异常：
 //   - 若 args 中类型不匹配，则使用默认值，避免因强制类型转换导致 panic
-//   - selfhost 存储：未传 SelfHostedStruct 形态的 RemoteConfig、或 Public 未开启时，
-//     直接 panic（fail-fast）——此时拼出的 URL 必被签名网关以 401 拒绝，禁止静默产出坏链接
+//   - selfhost 存储：未传 SelfHostedStruct 形态的 RemoteConfig、Public 未开启或访问域名
+//     不可用时，降级返回原始 src 并记录日志——此时拼出的 URL 必被签名网关 401 拒绝，
+//     组件以日志告警而非 panic（ToMedia 常在模板渲染期调用，fail-fast 会打崩整页请求）
 //
 // 示例：
 //
@@ -97,16 +99,15 @@ func (a *Attachment) ToMedia(src string, args ...interface{}) string {
 
 // selfHostMedia 处理 selfhost 存储类型下 ToMedia 的 URL 拼接分支。
 // 仅当 SelfHostedStruct.Public 开启时拼接免 token 的公有访问 URL（域名 + 网关前缀 + 相对路径，
-// 对齐 OSS 公有桶语义）；未开启或配置缺失时 fail-fast panic，杜绝静默产出必 401 的坏链接。
+// 对齐 OSS 公有桶语义）；未开启或配置缺失时降级返回原始 src 并记录日志——此类 URL 必被
+// 签名网关以 401 拒绝，但 ToMedia 常在模板渲染期调用，fail-fast panic 会打崩整页请求，
+// 故选择降级而非 panic，问题通过日志暴露。
 //
 // 参数：
 //   - src: 附件路径（相对对象键、static/ 资源路径或已带协议的完整 URL）
 //
 // 返回值：
-//   - 可直接访问的完整 URL
-//
-// 异常：
-//   - RemoteConfig 不是 SelfHostedStruct、Public 未开启或访问域名不可用时 panic
+//   - 可直接访问的完整 URL；配置不可用时降级返回原始 src（不返回错误，日志告警）
 func (a *Attachment) selfHostMedia(src string) string {
 	// 已是完整 URL：视为最终形态原样返回；协议相对链接对齐主流程语义
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
@@ -122,15 +123,19 @@ func (a *Attachment) selfHostMedia(src string) string {
 
 	conf, ok := a.RemoteConfig.(jcbaseGo.SelfHostedStruct)
 	if !ok {
-		panic("attachment.ToMedia: selfhost 存储必须传入 jcbaseGo.SelfHostedStruct 作为 RemoteConfig；" +
-			"私有模式下获取访问链接请使用 GetPresignDownloadURL")
+		log.Println("attachment.ToMedia: selfhost 存储未传入 SelfHostedStruct 形态的 RemoteConfig，" +
+			"已降级返回原始路径；私有模式获取访问链接请使用 GetPresignDownloadURL")
+		return src
 	}
 	if !conf.Public {
-		panic("attachment.ToMedia: selfhost 为私有模式（Public=false），拼接的 URL 无签名 token 会被网关 401 拒绝；" +
-			"请开启 SelfHostedStruct.Public 或改用 GetPresignDownloadURL")
+		log.Println("attachment.ToMedia: selfhost 为私有模式（Public=false），拼出的 URL 会被网关 401 拒绝，" +
+			"已降级返回原始路径；可开启 SelfHostedStruct.Public 或改用 GetPresignDownloadURL")
+		return src
 	}
 	if a.BaseConfig.VisitDomain == "" || a.BaseConfig.VisitDomain == "/" {
-		panic("attachment.ToMedia: selfhost 访问域名不可用（VisitDomain 为空），请检查 BaseURL / CustomizeVisitDomain 配置")
+		log.Println("attachment.ToMedia: selfhost 访问域名不可用（VisitDomain 为空），" +
+			"已降级返回原始路径，请检查 BaseURL / CustomizeVisitDomain 配置")
+		return src
 	}
 
 	prefix := conf.PathPrefix

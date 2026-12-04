@@ -574,8 +574,9 @@ type sectionReadCloser struct {
 // 各实现与 gateway 降级路径共用的统一解析器。
 //   - 支持开区间 bytes=start-（end 返回 -1，表示「到文件末尾」）；
 //   - 不支持 suffix range（bytes=-500）与多段 Range，返回错误；
+//   - 不支持倒序区间（bytes=100-50，end < start），返回错误。
 //     调用方收到错误时应忽略 Range 按 200 全量处理（RFC 7233 对无法识别的
-//     Range 单位/语法要求忽略）。
+//     Range 单位/语法要求忽略；§2.1 明确 last-byte-pos < first-byte-pos 属语法无效）。
 //
 // 参数：
 //   - value string: Range 头值，如 "bytes=0-1023"、"bytes=100-"
@@ -602,6 +603,11 @@ func ParseByteRange(value string) (int64, int64, error) {
 	end, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || end < 0 {
 		return 0, 0, errors.New("invalid end")
+	}
+	// 倒序区间（end < start）属语法无效，必须拒绝：否则网关降级路径会产出
+	// 非法 Content-Range 与负数 Content-Length（RFC 7233 §2.1）
+	if end < start {
+		return 0, 0, errors.New("end less than start")
 	}
 	return start, end, nil
 }
