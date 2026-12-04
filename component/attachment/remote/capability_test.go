@@ -60,7 +60,7 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 		caps := clients[name].(CapabilityReporter).Capabilities()
 		optional := []Capability{
 			CapabilityPresignUpload, CapabilityPresignDownload,
-			CapabilityObjectExists, CapabilityObjectMeta, CapabilityStreamDownload,
+			CapabilityObjectExists, CapabilityObjectMeta, CapabilityStreamDownload, CapabilitySeekDownload,
 		}
 		for _, c := range optional {
 			assertStatus(t, name, caps, c, false, false)
@@ -71,8 +71,9 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 		}
 	}
 
-	// COS/OSS/selfhost：可选能力全部支持且可用
-	for _, name := range []string{string(TypeCOS), string(TypeOSS), string(TypeSelfHost)} {
+	// COS/OSS：除 SeekDownload 外的可选能力全部支持且可用
+	// （HTTP 响应流不可 Seek，SeekDownloader 仅 selfhost 实现）
+	for _, name := range []string{string(TypeCOS), string(TypeOSS)} {
 		caps := clients[name].(CapabilityReporter).Capabilities()
 		optional := []Capability{
 			CapabilityPresignUpload, CapabilityPresignDownload,
@@ -81,13 +82,24 @@ func TestClientCapabilities_Matrix(t *testing.T) {
 		for _, c := range optional {
 			assertStatus(t, name, caps, c, true, true)
 		}
+		assertStatus(t, name, caps, CapabilitySeekDownload, false, false)
 	}
 
-	// 七牛（已配置 DownloadDomain）：下载系能力全部可用
+	// selfhost：可选能力全部支持且可用（本地文件天然可 Seek）
+	selfHostCaps := clients[string(TypeSelfHost)].(CapabilityReporter).Capabilities()
+	for _, c := range []Capability{
+		CapabilityPresignUpload, CapabilityPresignDownload,
+		CapabilityObjectExists, CapabilityObjectMeta, CapabilityStreamDownload, CapabilitySeekDownload,
+	} {
+		assertStatus(t, string(TypeSelfHost), selfHostCaps, c, true, true)
+	}
+
+	// 七牛（已配置 DownloadDomain）：下载系能力全部可用，SeekDownload 不支持
 	qiniuCaps := clients[string(TypeQiniu)].(CapabilityReporter).Capabilities()
 	for _, c := range []Capability{CapabilityDownload, CapabilityPresignDownload, CapabilityStreamDownload} {
 		assertStatus(t, string(TypeQiniu), qiniuCaps, c, true, true)
 	}
+	assertStatus(t, string(TypeQiniu), qiniuCaps, CapabilitySeekDownload, false, false)
 
 	// 七牛（未配置 DownloadDomain）：下载系能力「支持但暂不可用」
 	qiniuNoDomain := mustNewClient(t, TypeQiniu, QiniuConfig(jcbaseGo.QiniuStruct{

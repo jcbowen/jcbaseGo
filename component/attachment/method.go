@@ -31,6 +31,9 @@ const defaultLocalDir = "attachment"
 //	att.ToMedia("images/avatar.png") => "https://cdn.host/images/avatar.png" // 远程存储：仅补全访问域名
 //	att.ToMedia("static/js/app.js") => "https://host/static/js/app.js" // 含 static/ 的资源：从 static/ 处拼接本地域名
 //	att.ToMedia("https://host/uploads/images/avatar.png") => "https://cdn.host/images/avatar.png" // 本地完整 URL 重组（远程存储时切换到远程域名）
+//
+// ⚠️ selfhost 存储类型不适用本方法：ToMedia 拼出的 URL 无网关前缀也无签名 token，
+// 会被签名网关以 401 拒绝。selfhost 场景必须使用 GetPresignDownloadURL / GetUploadPlan。
 func (a *Attachment) ToMedia(src string, args ...interface{}) string {
 	isLocal := false // 是否强制使用本地附件域名
 	isCache := true  // 是否启用缓存，false 时在路径尾部追加 ?v= 时间戳以绕过缓存

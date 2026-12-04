@@ -175,8 +175,14 @@ func (h *Handler) objectKey(requestPath string) (string, error) {
 		return "", errors.New("path outside gateway prefix")
 	}
 	key := strings.TrimPrefix(requestPath, h.pathPrefix)
-	if key == "" || strings.Contains(key, "..") || strings.Contains(key, "\\") {
+	if key == "" || strings.Contains(key, "\\") {
 		return "", errors.New("invalid object key")
+	}
+	// 与签发端 safePath 语义一致：按路径段判断「..」，避免误伤文件名本身含「..」的合法键（如 a..b.png）。
+	for _, seg := range strings.Split(key, "/") {
+		if seg == ".." {
+			return "", errors.New("invalid object key")
+		}
 	}
 	return path.Clean(key), nil
 }
@@ -204,10 +210,6 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request, payload s
 			return
 		}
 		writeError(w, http.StatusBadRequest, "read body failed")
-		return
-	}
-	if int64(len(data)) > limit {
-		writeError(w, http.StatusRequestEntityTooLarge, "payload too large")
 		return
 	}
 	if err := h.client.Upload(r.Context(), payload.Key, data); err != nil {
@@ -316,7 +318,9 @@ func (h *Handler) objectMeta(ctx context.Context, key string) *remote.ObjectMeta
 	return meta
 }
 
-// serveStream 输出不可 Seek 的流式下载，手动补齐 206 所需的 Content-Range / Content-Length。
+// serveStream 输出不可 Seek 的流式下载。
+// 仅当「Range 语法合法且可产出完整 Content-Range」时返回 206；否则忽略 Range
+// 以全量方式打开流按 200 返回（RFC 7233：206 必须携带 Content-Range）。
 // 非法或越界 Range 返回 416；其余错误按 404/500 分类。
 //
 // 参数：
@@ -330,28 +334,27 @@ func (h *Handler) objectMeta(ctx context.Context, key string) *remote.ObjectMeta
 //   - 无
 func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, streamer remote.StreamDownloader, key string, headOnly bool) {
 	rangeHeader := r.Header.Get("Range")
-	reader, err := streamer.OpenDownload(r.Context(), key, &remote.OpenDownloadOptions{Range: rangeHeader})
-	if errors.Is(err, remote.ErrObjectNotFound) {
-		writeError(w, http.StatusNotFound, "object not found")
-		return
-	}
-	if errors.Is(err, remote.ErrOptionUnsupported) {
-		// RFC 7233：416 时 Content-Range 为「bytes 星号 / 总大小」，总大小未知时该位用星号。
-		contentRange := "bytes */*"
+
+	// HEAD：优先用元信息直接回 Content-Length，不打开下载流；元信息不可用时才回退到打开流。
+	if headOnly {
 		if meta := h.objectMeta(r.Context(), key); meta != nil {
-			contentRange = fmt.Sprintf("bytes */%d", meta.Size)
+			w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+			w.WriteHeader(http.StatusOK)
+			return
 		}
-		w.Header().Set("Content-Range", contentRange)
-		writeError(w, http.StatusRequestedRangeNotSatisfiable, "range not satisfiable")
-		return
 	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "download failed")
+
+	start, end, rangeErr := remote.ParseByteRange(rangeHeader)
+	useRange := rangeErr == nil // rangeHeader 为空时 ParseByteRange 返回错误，useRange 自然为 false
+
+	reader, ok := h.openStream(w, r, streamer, key, useRange, rangeHeader)
+	if !ok {
 		return
 	}
 	defer func() { _ = reader.Close() }()
 
-	if rangeHeader == "" {
+	if !useRange {
+		w.Header().Set("Accept-Ranges", "bytes")
 		w.WriteHeader(http.StatusOK)
 		if !headOnly {
 			_, _ = io.Copy(w, reader)
@@ -359,19 +362,30 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, streamer r
 		return
 	}
 
-	// 206 响应必须带 Content-Range；从对象元信息取总大小，无法获取时按未知长度处理。
+	// 206 响应必须带 Content-Range；从对象元信息取总大小，无法获取时改按 200 全量输出。
 	total, totalKnown := int64(0), false
 	if meta := h.objectMeta(r.Context(), key); meta != nil {
 		total, totalKnown = meta.Size, true
 	}
-	start, end, rangeErr := parseSingleRange(rangeHeader)
-	if rangeErr == nil && totalKnown {
-		if end < 0 || end >= total {
-			end = total - 1
+	if !totalKnown || start >= total {
+		_ = reader.Close()
+		fullReader, ok2 := h.openStream(w, r, streamer, key, false, "")
+		if !ok2 {
+			return
 		}
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
-		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		defer func() { _ = fullReader.Close() }()
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.WriteHeader(http.StatusOK)
+		if !headOnly {
+			_, _ = io.Copy(w, fullReader)
+		}
+		return
 	}
+	if end < 0 || end >= total {
+		end = total - 1
+	}
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.WriteHeader(http.StatusPartialContent)
 	if !headOnly {
@@ -379,25 +393,44 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, streamer r
 	}
 }
 
-// objectTotal 从客户端元信息读取对象总字节数，用于构造 Content-Range。
+// openStream 建立下载流并把客户端错误映射为 HTTP 响应。返回 false 表示错误响应
+// 已写出，调用方直接返回。
 //
 // 参数：
-//   - ctx context.Context: 上下文
+//   - w http.ResponseWriter: 响应写入器
+//   - r *http.Request: 下载请求
+//   - streamer remote.StreamDownloader: 流式下载客户端
 //   - key string: 对象键
+//   - useRange bool: 是否向客户端透传 Range
+//   - rangeHeader string: 原始 Range 头（useRange 为 true 时透传；用于 416 判定）
 //
 // 返回值：
-//   - int64: 对象总字节数；无法确定时为 0
-//   - bool: 是否成功获取总字节数
-func (h *Handler) objectTotal(ctx context.Context, key string) (int64, bool) {
-	metaReader, ok := h.client.(remote.ObjectMetaReader)
-	if !ok {
-		return 0, false
+//   - io.ReadCloser: 下载流，调用方负责关闭；失败时为 nil
+//   - bool: 是否成功建立
+func (h *Handler) openStream(w http.ResponseWriter, r *http.Request, streamer remote.StreamDownloader, key string, useRange bool, rangeHeader string) (io.ReadCloser, bool) {
+	var opts *remote.OpenDownloadOptions
+	if useRange {
+		opts = &remote.OpenDownloadOptions{Range: rangeHeader}
 	}
-	meta, err := metaReader.HeadObjectMeta(ctx, key)
-	if err != nil || meta == nil || meta.Size < 0 {
-		return 0, false
+	reader, err := streamer.OpenDownload(r.Context(), key, opts)
+	if err == nil {
+		return reader, true
 	}
-	return meta.Size, true
+	switch {
+	case errors.Is(err, remote.ErrObjectNotFound):
+		writeError(w, http.StatusNotFound, "object not found")
+	case errors.Is(err, remote.ErrOptionUnsupported) && rangeHeader != "":
+		// RFC 7233：416 时 Content-Range 为「bytes 星号 / 总大小」，总大小未知时该位用星号。
+		contentRange := "bytes */*"
+		if meta := h.objectMeta(r.Context(), key); meta != nil {
+			contentRange = fmt.Sprintf("bytes */%d", meta.Size)
+		}
+		w.Header().Set("Content-Range", contentRange)
+		writeError(w, http.StatusRequestedRangeNotSatisfiable, "range not satisfiable")
+	default:
+		writeError(w, http.StatusInternalServerError, "download failed")
+	}
+	return nil, false
 }
 
 // serveFull 以一次性下载方式输出对象，忽略 Range 请求头。
@@ -411,6 +444,14 @@ func (h *Handler) objectTotal(ctx context.Context, key string) (int64, bool) {
 // 返回值：
 //   - 无
 func (h *Handler) serveFull(w http.ResponseWriter, r *http.Request, key string, headOnly bool) {
+	// HEAD：优先用元信息直接回 Content-Length，避免为读长度而把整个对象载入内存。
+	if headOnly {
+		if meta := h.objectMeta(r.Context(), key); meta != nil {
+			w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
 	data, err := h.client.Download(r.Context(), key)
 	if errors.Is(err, remote.ErrObjectNotFound) {
 		writeError(w, http.StatusNotFound, "object not found")
@@ -425,37 +466,6 @@ func (h *Handler) serveFull(w http.ResponseWriter, r *http.Request, key string, 
 	if !headOnly {
 		_, _ = w.Write(data)
 	}
-}
-
-// parseSingleRange 解析 bytes=start-end 形式的单段 Range，供降级路径构造 Content-Range。
-//
-// 参数：
-//   - value string: Range 请求头值
-//
-// 返回值：
-//   - int64: 起始偏移（含）
-//   - int64: 结束偏移（含），-1 表示未指定
-//   - error: 格式非法时返回错误
-func parseSingleRange(value string) (int64, int64, error) {
-	if !strings.HasPrefix(value, "bytes=") {
-		return 0, 0, errors.New("missing bytes= prefix")
-	}
-	parts := strings.SplitN(strings.TrimPrefix(value, "bytes="), "-", 2)
-	if len(parts) != 2 || parts[0] == "" {
-		return 0, 0, errors.New("expected bytes=start-end")
-	}
-	start, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || start < 0 {
-		return 0, 0, errors.New("invalid start")
-	}
-	if parts[1] == "" {
-		return start, -1, nil
-	}
-	end, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || end < 0 {
-		return 0, 0, errors.New("invalid end")
-	}
-	return start, end, nil
 }
 
 // handleDelete 删除对象。

@@ -209,6 +209,7 @@ func (c *COSClient) Capabilities() CapabilitySet {
 		ObjectExists:    capSupported(),
 		ObjectMeta:      capSupported(),
 		StreamDownload:  capSupported(),
+		SeekDownload:    capUnsupported("HTTP 响应流不可 Seek，仅 selfhost 支持 SeekDownloader"),
 	}
 }
 

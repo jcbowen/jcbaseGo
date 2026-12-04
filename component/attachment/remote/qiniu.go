@@ -129,6 +129,7 @@ func (c *QiniuClient) Capabilities() CapabilitySet {
 		ObjectExists:    capSupported(),
 		ObjectMeta:      capSupported(),
 		StreamDownload:  downloadStatus,
+		SeekDownload:    capUnsupported("HTTP 响应流不可 Seek，仅 selfhost 支持 SeekDownloader"),
 	}
 }
 
@@ -612,7 +613,7 @@ func qiniuMetaKey(key string) string {
 }
 
 // extractQiniuAttachmentName 从 Content-Disposition 值中提取 filename，
-// 兼容 filename="pkg.zip" 与 filename*=utf-8''pkg.zip 两种形式。
+// 兼容 filename="pkg.zip" 与 filename*=utf-8”pkg.zip 两种形式。
 //
 // 参数：
 //   - contentDisposition string: Content-Disposition 头的值

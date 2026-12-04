@@ -26,6 +26,8 @@ var (
 	ErrExpired = errors.New("signature token expired")
 	// ErrEmptySecret 表示构造签名器时未提供密钥。
 	ErrEmptySecret = errors.New("signing secret must not be empty")
+	// ErrInvalidMaxTTL 表示构造签名器时传入的 maxTTL 非正数，属于配置错误而非 token 错误。
+	ErrInvalidMaxTTL = errors.New("maxTTL must be positive")
 )
 
 // Payload 是签名的载荷内容。所有字段均参与 HMAC 计算，篡改任意字段都会导致校验失败。
@@ -93,7 +95,7 @@ func New(secret []byte, opts ...Option) (*Signer, error) {
 		}
 	}
 	if s.maxTTL <= 0 {
-		return nil, fmt.Errorf("maxTTL must be positive: %w", ErrInvalidToken)
+		return nil, ErrInvalidMaxTTL
 	}
 	return s, nil
 }

@@ -260,6 +260,7 @@ func (c *SFTPClient) Capabilities() CapabilitySet {
 		ObjectExists:    capUnsupported("SFTP 无低成本对象探测能力，上层按「存在」处理以保持秒传行为"),
 		ObjectMeta:      capUnsupported("SFTP 协议不支持对象元信息读取"),
 		StreamDownload:  capUnsupported("SFTP 协议不支持流式下载"),
+		SeekDownload:    capUnsupported("SFTP 协议不支持可 Seek 下载"),
 	}
 }
 

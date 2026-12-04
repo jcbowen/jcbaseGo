@@ -273,8 +273,8 @@ func newTestGatewayClient(t *testing.T) *remote.SelfHostClient {
 // 模拟不可 Seek 的云存储客户端，用于测试网关的流式降级路径（206/416 协议头）。
 type streamOnlyClient struct{}
 
-func (c *streamOnlyClient) Upload(_ context.Context, _ string, _ []byte) error  { return nil }
-func (c *streamOnlyClient) Delete(_ context.Context, _ string) error            { return nil }
+func (c *streamOnlyClient) Upload(_ context.Context, _ string, _ []byte) error { return nil }
+func (c *streamOnlyClient) Delete(_ context.Context, _ string) error           { return nil }
 func (c *streamOnlyClient) List(_ context.Context, _ remote.ListOptions) (remote.ListResult, error) {
 	return remote.ListResult{}, nil
 }
@@ -378,5 +378,107 @@ func TestHandler_StreamRange416CarriesTotal(t *testing.T) {
 	}
 	if got := rec.Header().Get("Content-Range"); got != "bytes */10" {
 		t.Fatalf("Content-Range = %q", got)
+	}
+}
+
+func TestHandler_StreamInvalidRangeIgnoredAs200(t *testing.T) {
+	h, _, signer := newStreamGateway(t)
+
+	// suffix range（bytes=-500）无法产出完整 Content-Range：忽略 Range 按 200 全量返回，
+	// 而不是输出违反 RFC 7233 的无 Content-Range 206
+	req := signedDownloadURL(t, signer, "docs/a.txt", "bytes=-500")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != "0123456789" {
+		t.Fatalf("body = %q, want full object", rec.Body.String())
+	}
+}
+
+func TestHandler_HEADCarriesContentLength(t *testing.T) {
+	// Seek 路径（selfhost）：http.ServeContent 正确处理 HEAD
+	h, client := newTestGateway(t)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	plan, err := client.GetUploadPlan(context.Background(), "docs/a.txt", nil)
+	if err != nil {
+		t.Fatalf("GetUploadPlan() error: %v", err)
+	}
+	resp := putURL(t, gatewayURL(t, plan.URL, server), "abc")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT status = %d", resp.StatusCode)
+	}
+	dlURL, _, err := client.PresignGet(context.Background(), "docs/a.txt", nil)
+	if err != nil {
+		t.Fatalf("PresignGet() error: %v", err)
+	}
+	headReq, err := http.NewRequest(http.MethodHead, gatewayURL(t, dlURL, server), nil)
+	if err != nil {
+		t.Fatalf("NewRequest(HEAD) error: %v", err)
+	}
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil {
+		t.Fatalf("HEAD error: %v", err)
+	}
+	defer func() { _ = headResp.Body.Close() }()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD status = %d", headResp.StatusCode)
+	}
+	if got := headResp.Header.Get("Content-Length"); got != "3" {
+		t.Fatalf("seek HEAD Content-Length = %q, want 3", got)
+	}
+
+	// 降级路径（不可 Seek 客户端）：HEAD 用元信息直接回 Content-Length，不打开下载流
+	streamH, _, streamSigner := newStreamGateway(t)
+	headReq2 := signedDownloadURL(t, streamSigner, "docs/a.txt", "")
+	headReq2.Method = http.MethodHead
+	rec := httptest.NewRecorder()
+	streamH.ServeHTTP(rec, headReq2)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stream HEAD status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Length"); got != "10" {
+		t.Fatalf("stream HEAD Content-Length = %q, want 10", got)
+	}
+	if rec.Body.String() != "" {
+		t.Fatalf("stream HEAD should not carry body, got %q", rec.Body.String())
+	}
+}
+
+func TestHandler_DotsInFilenameEndToEnd(t *testing.T) {
+	h, client := newTestGateway(t)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	// 文件名含「..」但路径段不含「..」的合法键：签发、上传、下载全链路应畅通
+	plan, err := client.GetUploadPlan(context.Background(), "docs/a..b..png", nil)
+	if err != nil {
+		t.Fatalf("GetUploadPlan() error: %v", err)
+	}
+	resp := putURL(t, gatewayURL(t, plan.URL, server), "pngdata")
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("PUT status = %d", resp.StatusCode)
+	}
+
+	dlURL, _, err := client.PresignGet(context.Background(), "docs/a..b..png", nil)
+	if err != nil {
+		t.Fatalf("PresignGet() error: %v", err)
+	}
+	getResp, err := http.Get(gatewayURL(t, dlURL, server))
+	if err != nil {
+		t.Fatalf("GET error: %v", err)
+	}
+	defer func() { _ = getResp.Body.Close() }()
+	body, err := io.ReadAll(getResp.Body)
+	if err != nil {
+		t.Fatalf("read body error: %v", err)
+	}
+	if getResp.StatusCode != http.StatusOK || string(body) != "pngdata" {
+		t.Fatalf("GET status = %d, body = %q", getResp.StatusCode, body)
 	}
 }

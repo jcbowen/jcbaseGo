@@ -395,6 +395,7 @@ func main() {
 | 对象存在性探测 | ✅ | ✅ | ✅ | ✅ | ❌（按存在处理） |
 | 元信息读取 | ✅ | ✅ | ✅ | ✅ | ❌ |
 | 流式下载 | ✅ | ✅ | ✅（依赖 DownloadDomain） | ✅（支持 Range） | ❌ |
+| 可 Seek 下载（SeekDownloader） | ❌（HTTP 流不可 Seek） | ❌（HTTP 流不可 Seek） | ❌（HTTP 流不可 Seek） | ✅（网关走 ServeContent） | ❌ |
 | 能力自省（Capabilities） | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 注意：七牛云的一次性下载（`Download`）、预签名下载与流式下载均依赖绑定到空间的 `DownloadDomain`。
@@ -889,6 +890,12 @@ plan, err := att.GetUploadPlan(ctx, "images/a.png", nil)
 
 预签名下载：`att.GetPresignDownloadURL(ctx, key, opts)` 返回带签名的 GET URL；`ResponseContentDisposition` / `ResponseContentType` / `ResponseCacheControl` 会签进 token，由网关设置响应头。
 
+**⚠️ selfhost 下禁用 `toMedia` 拼接访问 URL**：attachment 层为兼容旧代码会把 selfhost 的
+`VisitDomain` 设为 `BaseURL`，因此 `att.ToMedia(...)` 拼出的 URL 是 `BaseURL + 相对路径`——
+它既不含 `/attachments/` 网关前缀，也不携带 token，访问必然被网关以 401 拒绝。
+selfhost 场景获取访问链接**只能用 `GetPresignDownloadURL`**（或 `GetUploadPlan`），
+不要把 toMedia 的返回值用于 selfhost 存储。
+
 ### 安全说明
 
 - 签名覆盖 `op / key / exp / maxBytes / 下载响应头`，使用 HMAC-SHA256 与常量时间比较；篡改任意字段或换密钥均无法通过校验。
@@ -899,8 +906,14 @@ plan, err := att.GetUploadPlan(ctx, "images/a.png", nil)
   即使业务配置为「不限制」，网关硬上限仍防止持有效签名的请求耗尽内存；可用
   `gateway.NewHandler(client, signer, gateway.WithMaxRequestBodyBytes(10<<20))` 调整。
 - 下载优先走可 Seek 客户端 + `http.ServeContent`，标准库完整处理 Range/206/条件请求；
-  不可 Seek 的云存储降级路径会补齐 `Content-Range` / `Content-Length`，非法 Range 返回 416。
+  不可 Seek 的云存储降级路径会补齐 `Content-Range` / `Content-Length`，
+  无法产出完整 `Content-Range`（Range 语法不识别或总大小未知）时忽略 Range 按 200 全量返回。
 - `plan.ExpiresAt` 与 token 内 `exp` 由同一个 `ClampExpires` 计算，前端按 `ExpiresAt` 续期判断不会误判。
+
+**已知限制（后续演进方向）**：网关上传目前用 `io.ReadAll` 把请求体整块读入内存
+（受硬上限约束，默认 100MB）。根因是统一接口 `Client.Upload` 只接受 `[]byte`；
+若未来出现大文件自托管上传场景，应为 `remote.Client` 增加 `UploadStream` 类可选接口，
+网关改为流式落盘，避免全量驻留内存。
 
 ## 错误处理
 

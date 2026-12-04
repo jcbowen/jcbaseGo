@@ -265,7 +265,7 @@ func (c *SelfHostClient) Capabilities() CapabilitySet {
 	return CapabilitySet{
 		Upload: capSupported(), Download: capSupported(), Delete: capSupported(), List: capSupported(),
 		PresignUpload: capSupported(), PresignDownload: capSupported(), ObjectExists: capSupported(),
-		ObjectMeta: capSupported(), StreamDownload: capSupported(),
+		ObjectMeta: capSupported(), StreamDownload: capSupported(), SeekDownload: capSupported(),
 	}
 }
 
@@ -501,7 +501,7 @@ func (c *SelfHostClient) OpenDownload(ctx context.Context, remotePath string, op
 		return file, nil
 	}
 
-	start, end, err := parseByteRange(opts.Range)
+	start, end, err := ParseByteRange(opts.Range)
 	if err != nil {
 		_ = file.Close()
 		return nil, fmt.Errorf("%w: invalid Range %q: %v", ErrOptionUnsupported, opts.Range, err)
@@ -557,26 +557,34 @@ type sectionReadCloser struct {
 	io.Closer
 }
 
-// parseByteRange 解析 bytes=start-end 形式的 Range 头，只支持单段。
+// ParseByteRange 解析 bytes=start-end 形式的单段 Range 头，是 remote 包内
+// 各实现与 gateway 降级路径共用的统一解析器。
+//   - 支持开区间 bytes=start-（end 返回 -1，表示「到文件末尾」）；
+//   - 不支持 suffix range（bytes=-500）与多段 Range，返回错误；
+//     调用方收到错误时应忽略 Range 按 200 全量处理（RFC 7233 对无法识别的
+//     Range 单位/语法要求忽略）。
 //
 // 参数：
-//   - value string: Range 头值，如 "bytes=0-1023"
+//   - value string: Range 头值，如 "bytes=0-1023"、"bytes=100-"
 //
 // 返回值：
 //   - int64: 起始偏移（含）
-//   - int64: 结束偏移（含）
+//   - int64: 结束偏移（含），-1 表示未指定（开区间）
 //   - error: 格式非法时返回错误
-func parseByteRange(value string) (int64, int64, error) {
+func ParseByteRange(value string) (int64, int64, error) {
 	if !strings.HasPrefix(value, "bytes=") {
 		return 0, 0, errors.New("missing bytes= prefix")
 	}
 	parts := strings.SplitN(strings.TrimPrefix(value, "bytes="), "-", 2)
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	if len(parts) != 2 || parts[0] == "" {
 		return 0, 0, errors.New("expected bytes=start-end")
 	}
 	start, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil || start < 0 {
 		return 0, 0, errors.New("invalid start")
+	}
+	if parts[1] == "" {
+		return start, -1, nil
 	}
 	end, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || end < 0 {
