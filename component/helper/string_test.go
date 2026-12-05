@@ -37,20 +37,20 @@ func TestConvertCamelToSnakeMatchGorm(t *testing.T) {
 // TestConvertCamelToSnakeBasic 基础行为回归
 func TestConvertCamelToSnakeBasic(t *testing.T) {
 	cases := map[string]string{
-		"ProjectID":          "project_id",
-		"ParentID":           "parent_id",
-		"ManagerIDs":         "manager_ids",
-		"MemberIDs":          "member_ids",
-		"DefaultMemberIDs":   "default_member_ids",
-		"UserID":             "user_id",
-		"AppID":              "app_id",
-		"ClientID":           "client_id",
-		"ExternalID":         "external_id",
-		"HelloWorld":         "hello_world",
-		"HTTPServer":         "http_server",
-		"APIKey":             "api_key",
-		"CreatedAt":          "created_at",
-		"":                   "",
+		"ProjectID":        "project_id",
+		"ParentID":         "parent_id",
+		"ManagerIDs":       "manager_ids",
+		"MemberIDs":        "member_ids",
+		"DefaultMemberIDs": "default_member_ids",
+		"UserID":           "user_id",
+		"AppID":            "app_id",
+		"ClientID":         "client_id",
+		"ExternalID":       "external_id",
+		"HelloWorld":       "hello_world",
+		"HTTPServer":       "http_server",
+		"APIKey":           "api_key",
+		"CreatedAt":        "created_at",
+		"":                 "",
 	}
 	for input, want := range cases {
 		if got := NewStr(input).ConvertCamelToSnake(); got != want {
