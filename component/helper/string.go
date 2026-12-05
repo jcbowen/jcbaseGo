@@ -188,18 +188,72 @@ func (s *Str) EscapeHTML() string {
 	return html.EscapeString(s.String)
 }
 
-// ConvertCamelToSnake 转换驼峰字符串为下划线字符串
-func (s *Str) ConvertCamelToSnake() string {
-	// 查找大写字母的位置
-	var uppercasePattern = regexp.MustCompile(`([A-Z])`)
-	// 将大写字母替换为下划线，后跟小写字母
-	snake := uppercasePattern.ReplaceAllString(s.String, `_$1`)
-	// 将整个字符串转换为小写
-	snake = strings.ToLower(snake)
-	// 删除前导下划线（如果存在）
-	snake = strings.TrimPrefix(snake, "_")
+// commonInitialisms 常见缩写词表，与 GORM schema.NamingStrategy 保持一致
+var commonInitialisms = []string{"API", "ASCII", "CPU", "CSS", "DNS", "EOF", "GUID", "HTML", "HTTP", "HTTPS", "ID", "IP", "JSON", "LHS", "QPS", "RAM", "RHS", "RPC", "SLA", "SMTP", "SSH", "TLS", "TTL", "UID", "UI", "UUID", "URI", "URL", "UTF8", "VM", "XML", "XSRF", "XSS"}
 
-	return snake
+// initialismsTitleReplacer 将缩写规整为 Title 形式（如 ID -> Id），
+// 供 ConvertCamelToSnake 在逐段转换前使用，保证与 GORM AutoMigrate 生成的列名一致
+// （否则 ProjectID 会被转成 project_i_d，而 GORM 实际建列名为 project_id）
+var initialismsTitleReplacer *strings.Replacer
+
+func init() {
+	pairs := make([]string, 0, len(commonInitialisms)*2)
+	for _, initialism := range commonInitialisms {
+		pairs = append(pairs, initialism, initialism[:1]+strings.ToLower(initialism[1:]))
+	}
+	initialismsTitleReplacer = strings.NewReplacer(pairs...)
+}
+
+// ConvertCamelToSnake 转换驼峰字符串为下划线字符串
+// 算法与 GORM schema.NamingStrategy.toDBName 对齐：先规整常见缩写词
+// （ProjectID -> ProjectId），再按下划线分隔逐段转换（ProjectId -> project_id）。
+// 连续大写缩写不会被逐字母拆开，如 UserID -> user_id、UserIDs -> user_ids、
+// HTTPServer -> http_server。
+func (s *Str) ConvertCamelToSnake() string {
+	value := initialismsTitleReplacer.Replace(s.String)
+	if value == "" {
+		return ""
+	}
+
+	var buf strings.Builder
+	// lastCase/nextCase/nextNumber/curCase：当前/相邻字符是否为大写或数字
+	var lastCase, nextCase, nextNumber bool
+	curCase := value[0] <= 'Z' && value[0] >= 'A'
+
+	for i, v := range value[:len(value)-1] {
+		nextCase = value[i+1] <= 'Z' && value[i+1] >= 'A'
+		nextNumber = value[i+1] >= '0' && value[i+1] <= '9'
+
+		if curCase {
+			if lastCase && (nextCase || nextNumber) {
+				// 连续大写中间的字母（如 ProjectId 中的 j..t 段之后无此场景，
+				// 主要覆盖 HTTPServer 中的 TTP 部分）不加下划线直接小写
+				buf.WriteRune(v + 32)
+			} else {
+				if i > 0 && value[i-1] != '_' && value[i+1] != '_' {
+					buf.WriteByte('_')
+				}
+				buf.WriteRune(v + 32)
+			}
+		} else {
+			buf.WriteRune(v)
+		}
+
+		lastCase = curCase
+		curCase = nextCase
+	}
+
+	// 处理最后一个字符：结尾为缩写大写段时补前导下划线并小写
+	if curCase {
+		if !lastCase && len(value) > 1 {
+			buf.WriteByte('_')
+		}
+		buf.WriteByte(value[len(value)-1] + 32)
+	} else {
+		buf.WriteByte(value[len(value)-1])
+	}
+
+	return buf.String()
 }
 
 // 数值转换
