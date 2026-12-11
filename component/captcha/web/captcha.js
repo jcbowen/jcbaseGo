@@ -40,6 +40,12 @@
   // 样式节点全局只注入一次（幂等）
   var STYLE_ID = 'jc-captcha-style';
   var STYLE_CSS = ''
+    // 隔离宿主页面的全局过渡样式（如管理端常见的 * { transition: all 0.3s }）：
+    // 拖拽期间拼图块每帧更新 transform，若被宿主过渡规则插值，会出现
+    // 「滑块已到位、拼图还要 0.3s 动画才追上」的延迟跟手观感。
+    // transition 不会被继承但全局 * 选择器会命中所有节点，故需在组件根上整体关闭；
+    // 加载指示等动画走 @keyframes（animation），不受本规则影响。
+    + '.jc-captcha,.jc-captcha *{transition:none!important}'
     + '.jc-captcha{width:320px;-webkit-user-select:none;user-select:none;font-family:inherit}'
     // touch-action:none 与滑轨手柄保持一致：阻止触摸设备上按住画布拖拽时
     // 浏览器接管为页面滚动手势（否则会立即触发 pointercancel 导致拖拽中断）
