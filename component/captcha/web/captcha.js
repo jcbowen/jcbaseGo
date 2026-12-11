@@ -47,7 +47,9 @@
     + '.jc-captcha-canvas.is-draggable{cursor:grab}'
     + '.jc-captcha-canvas.is-draggable:active{cursor:grabbing}'
     + '.jc-captcha-canvas img{position:absolute;top:0;left:0;display:block;pointer-events:none;-webkit-user-drag:none}'
-    + '.jc-captcha-puzzle{opacity:0.9;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.35))}'
+    + '.jc-captcha-puzzle{opacity:0.9;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.35));will-change:transform}'
+    // 拖拽期间挂起 drop-shadow：带 filter 的元素位移无法走廉价合成路径，每帧强制重绘
+    + '.jc-captcha-canvas.is-dragging .jc-captcha-puzzle{filter:none}'
     + '.jc-captcha-mask{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:6px;background:rgba(255,255,255,0.6);font-size:13px;color:#909399;z-index:2}'
     + '.jc-captcha-mask.is-success{background:rgba(103,194,58,0.28);color:#67c23a;font-weight:500}'
     + '.jc-captcha-refresh{position:absolute;top:8px;right:8px;z-index:3;padding:5px;border-radius:6px;background:rgba(255,255,255,0.75);color:#606266;cursor:pointer;display:flex;align-items:center}'
@@ -55,10 +57,10 @@
     + '.jc-captcha-track{position:relative;margin-top:10px;height:40px;border-radius:20px;background:#f0f2f5;border:1px solid #e4e7ed;overflow:hidden}'
     + '.jc-captcha-track.is-success{border-color:#b3e19d}'
     + '.jc-captcha-track.is-error{border-color:#fab6b6}'
-    + '.jc-captcha-fill{position:absolute;top:0;left:0;height:100%;background:#ebeafa}'
+    + '.jc-captcha-fill{position:absolute;top:0;left:0;width:100%;height:100%;background:#ebeafa;transform-origin:0 50%}'
     + '.jc-captcha-track.is-success .jc-captcha-fill{background:#e1f3d8}'
     + '.jc-captcha-track-text{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:13px;color:#909399}'
-    + '.jc-captcha-handle{position:absolute;top:0;left:0;width:40px;height:38px;display:flex;align-items:center;justify-content:center;background:#fff;border:1px solid #dcdfe6;border-radius:20px;color:#606266;cursor:grab;touch-action:none;box-shadow:0 1px 3px rgba(0,0,0,0.12)}'
+    + '.jc-captcha-handle{position:absolute;top:0;left:0;width:40px;height:38px;display:flex;align-items:center;justify-content:center;background:#fff;border:1px solid #dcdfe6;border-radius:20px;color:#606266;cursor:grab;touch-action:none;box-shadow:0 1px 3px rgba(0,0,0,0.12);will-change:transform}'
     + '.jc-captcha-handle:active{cursor:grabbing}'
     + '.jc-captcha-handle.is-success{color:#67c23a;border-color:#b3e19d;cursor:default}'
     + '.jc-captcha-error{margin-top:8px;font-size:12px;color:#f56c6c}'
@@ -182,10 +184,22 @@
     var puzzleWidth = 62;
     var trajectory = [];
     var removeDragListeners = null;
+    // 挂起的渲染帧句柄：0 表示无待执行渲染（拖拽期间的 DOM 写入按帧合并）
+    var rafId = 0;
 
     // maxDrag 可拖拽的最大水平距离 = 底图宽度 - 拼图块宽度
     function maxDrag() {
       return Math.max(canvasWidth - puzzleWidth, 0);
+    }
+
+    // renderPosition 将拼图块 / 滑轨手柄 / 填充条同步到当前 dragX 位置。
+    // 全部走 transform（合成器路径，不触发布局重排），供高频拖拽与状态切换共用。
+    // 填充条以 scaleX 缩放替代 width 写入（基准宽度 100%，缩放比 = (dragX+40)/画布宽）。
+    // 使用示例：拖拽 move 中只更新 dragX，再经 rAF 合并后调用本函数渲染一帧。
+    function renderPosition() {
+      puzzleImg.style.transform = 'translateX(' + dragX + 'px)';
+      handle.style.transform = 'translateX(' + dragX + 'px)';
+      fill.style.transform = 'scaleX(' + ((dragX + 40) / canvasWidth) + ')';
     }
 
     // setStatus 切换状态并同步视觉表现
@@ -214,11 +228,8 @@
       trackText.textContent = texts[next] || '';
       handle.classList.toggle('is-success', next === 'success');
       handle.innerHTML = next === 'success' ? ICONS.check : ICONS.rank;
-      // 滑块手柄位置与拼图块位置保持同步
-      var left = next === 'success' ? maxDrag() : dragX;
-      handle.style.left = left + 'px';
-      fill.style.width = (left + 40) + 'px';
-      puzzleImg.style.left = dragX + 'px';
+      // 滑块手柄位置与拼图块位置保持同步（成功态前 endDrag 已把 dragX 置为 maxDrag）
+      renderPosition();
     }
 
     // showError 显示错误提示并在 1.5s 后自动隐藏
@@ -262,6 +273,8 @@
     //   - e: 指针按下事件
     function onPointerDown(e) {
       if (status !== 'idle') return;
+      // 标记拖拽中：期间挂起拼图块 drop-shadow，避免带 filter 的元素每帧重绘
+      canvas.classList.add('is-dragging');
       var startX = e.clientX;
       var startY = e.clientY;
       var startTime = performance.now();
@@ -284,11 +297,14 @@
 
       function onMove(ev) {
         dragX = Math.min(Math.max(originX + ev.clientX - startX, 0), maxDrag());
-        setStatus('idle');
-        puzzleImg.style.left = dragX + 'px';
-        handle.style.left = dragX + 'px';
-        fill.style.width = (dragX + 40) + 'px';
         pushSample(ev);
+        // 高频 move 只更新数据：DOM 写入经 rAF 合并，一帧最多渲染一次，
+        // 避免事件风暴下逐事件做重型样式/DOM 操作导致渲染积压（拼图延迟跟手）
+        if (rafId) return;
+        rafId = global.requestAnimationFrame(function () {
+          rafId = 0;
+          renderPosition();
+        });
       }
 
       // endDrag 结束拖拽：松手（submit=true）发起服务端校验；
@@ -296,6 +312,12 @@
       function endDrag(submit) {
         removeDragListeners();
         removeDragListeners = null;
+        // 收尾：取消挂起的渲染帧并恢复拼图块阴影（后续状态切换会自行渲染位置）
+        if (rafId) {
+          global.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        canvas.classList.remove('is-dragging');
 
         // 误触（距离过短）或被系统手势打断：直接归位，不消耗校验次数
         if (!submit || dragX < MIN_DRAG_DISTANCE) {
@@ -361,6 +383,10 @@
       reset: reload,
       destroy: function () {
         if (removeDragListeners) removeDragListeners();
+        if (rafId) {
+          global.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
         canvas.removeEventListener('pointerdown', onPointerDown);
         handle.removeEventListener('pointerdown', onPointerDown);
         puzzleImg.removeEventListener('load', onPuzzleLoaded);
