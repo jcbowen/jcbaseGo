@@ -310,7 +310,10 @@
         }, parse).then(function (data) {
           dragX = maxDrag();
           setStatus('success');
-          if (options.onVerified) options.onVerified(data.ticket, data.expires_in);
+          // 成功态短暂停留后再触发回调：让用户可感知「验证通过」，也给自动化断言留出窗口
+          global.setTimeout(function () {
+            if (options.onVerified) options.onVerified(data.ticket, data.expires_in);
+          }, 300);
         }).catch(function () {
           // 校验失败后服务端已作废该验证码，自动换图并归位
           setStatus('error');
