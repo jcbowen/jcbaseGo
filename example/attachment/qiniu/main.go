@@ -38,26 +38,31 @@ func main() {
 
 		att := attachment.New(c, baseConfig, qiniuConfig)
 
-		// 生成上传授权，有效期 10 分钟
+		// 生成自描述直传计划，有效期 10 分钟
 		opts := &remote.PresignOptions{
 			Expires: 10 * time.Minute,
 			// ContentType 会转换为上传策略的 MimeLimit，服务端校验文件真实类型
 			// ContentType: "image/jpeg",
 			// Metadata: map[string]string{"uid": "12345"}, // 未加前缀会自动补齐为 x-qn-meta-uid
 		}
-		url, fields, err := att.GetPresignURL(c.Request.Context(), "images/2024/01/example.jpg", opts)
+		plan, err := att.GetUploadPlan(c.Request.Context(), "images/2024/01/example.jpg", opts)
 		if err != nil {
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
 
+		// 七牛为 form-token 模式：客户端以 multipart/form-data 将 plan.FormFields
+		// 与文件字段 plan.FileField 一并 POST 至 plan.URL 即可直传
 		c.JSON(200, gin.H{
 			"message": "七牛云上传授权生成成功",
 			"data": gin.H{
-				"url":    url,
-				"method": "POST_FORM",
+				"mode":   plan.Mode,
+				"method": plan.Method,
+				"url":    plan.URL,
 				// 前端以 multipart/form-data 携带这些表单字段，再附加 file 字段即可直传
-				"form_fields": fields,
+				"form_fields": plan.FormFields,
+				"file_field":  plan.FileField,
+				"expires_at":  plan.ExpiresAt,
 			},
 		})
 	})

@@ -1112,7 +1112,8 @@ qiniuClient, err := remote.NewQiniuClient(remote.QiniuConfig{
 | 能力 | 可选接口 | attachment 统一入口 |
 |---|---|---|
 | 存在性探测 | `remote.ObjectExister` | `ObjectExists` |
-| 预签名上传 | `remote.PresignUploader` | `GetPresignURL` |
+| 客户端直传（上传计划） | `remote.UploadPlanner` | `GetUploadPlan` |
+| 预签名上传（旧三元组，Deprecated） | `remote.PresignUploader` | `GetPresignURL` |
 | 预签名下载 | `remote.PresignDownloader` | `GetPresignDownloadURL` |
 | 流式下载 | `remote.StreamDownloader` | 类型断言后直接调用 |
 | 对象元信息 | `remote.ObjectMetaReader` | 类型断言后直接调用 |

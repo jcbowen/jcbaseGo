@@ -37,24 +37,28 @@ func main() {
 		// 创建附件实例
 		att := attachment.New(c, baseConfig, cosConfig)
 
-		// 生成预签名上传 URL，有效期 10 分钟
+		// 生成自描述直传计划，有效期 10 分钟
 		opts := &remote.PresignOptions{
 			Expires: 10 * time.Minute,
 			// ContentType: "image/jpeg", // 如需限制文件类型可取消注释
 			// Metadata:    map[string]string{"x-cos-meta-uid": "12345"}, // 自定义元数据建议使用 x-cos-meta- 前缀；未加前缀会自动补齐
 		}
-		url, headers, err := att.GetPresignURL(c.Request.Context(), "images/2024/01/example.jpg", opts)
+		plan, err := att.GetUploadPlan(c.Request.Context(), "images/2024/01/example.jpg", opts)
 		if err != nil {
 			c.JSON(400, gin.H{"error": err.Error()})
 			return
 		}
 
+		// COS 为 put-url 模式：客户端按 plan.Method 携带 plan.Headers，
+		// 将文件体 PUT 至 plan.URL 即可直传
 		c.JSON(200, gin.H{
-			"message": "预签名 URL 生成成功",
+			"message": "预签名上传计划生成成功",
 			"data": gin.H{
-				"url":     url,
-				"method":  "PUT",
-				"headers": headers,
+				"mode":       plan.Mode,
+				"method":     plan.Method,
+				"url":        plan.URL,
+				"headers":    plan.Headers,
+				"expires_at": plan.ExpiresAt,
 			},
 		})
 	})

@@ -51,7 +51,7 @@ func NewSelfHostClient(config SelfHostConfig) (*SelfHostClient, error) {
 		return nil, &Error{Op: "NewSelfHostClient", Err: fmt.Errorf("RootDir 必须是绝对路径，当前为 %q", config.RootDir)}
 	}
 	if config.Secret == "" {
-		return nil, &Error{Op: "NewSelfHostClient", Err: errors.New("Secret 不能为空")}
+		return nil, &Error{Op: "NewSelfHostClient", Err: errors.New("缺少 Secret 配置")}
 	}
 	if strings.TrimSpace(config.BaseURL) == "" {
 		return nil, &Error{Op: "NewSelfHostClient", Err: errors.New("BaseURL 不能为空")}

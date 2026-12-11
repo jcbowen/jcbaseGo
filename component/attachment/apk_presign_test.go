@@ -89,14 +89,18 @@ func TestApkPresignUpload(t *testing.T) {
 	defer cancel()
 
 	const contentType = "application/vnd.android.package-archive"
-	presignURL, headers, err := client.PresignUpload(ctx, objectName, &remote.PresignOptions{
+	plan, err := client.GetUploadPlan(ctx, objectName, &remote.PresignOptions{
 		Expires:     10 * time.Minute,
 		ContentType: contentType,
 	})
 	if err != nil {
-		t.Fatalf("签发预签名URL失败: %v", err)
+		t.Fatalf("签发上传计划失败: %v", err)
 	}
-	t.Logf("预签名URL已签发，对象路径: %s", objectName)
+	if plan.Mode != remote.UploadModePutURL || plan.Method != http.MethodPut {
+		t.Fatalf("上传计划模式不符: mode=%s method=%s，期望 put-url/PUT", plan.Mode, plan.Method)
+	}
+	presignURL, headers := plan.URL, plan.Headers
+	t.Logf("上传计划已签发（%s 模式），对象路径: %s", plan.Mode, objectName)
 
 	// 4. PUT 直传（模拟客户端：原样携带签名返回的 headers，body 为文件二进制）
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, presignURL, bytes.NewReader(apkBytes))

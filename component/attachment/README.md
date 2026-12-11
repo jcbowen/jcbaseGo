@@ -463,13 +463,13 @@ if (plan.mode === "put-url") {
 - COS 预签名默认签入 Host，客户端必须使用返回的域名上传，不可改写；
 - 预签名有效期最长不超过 7 天（604800 秒），超出会返回错误；`Expires` 为零时默认 10 分钟。
 
-### 预签名上传（旧三元组接口，Deprecated）
+### 预签名上传完整示例（GetUploadPlan）
 
-`GetPresignURL` 返回 `(url, headers, error)` 三元组：OSS/COS 的 `headers` 为已签名请求头
-（PUT 上传），七牛云的 `headers` 实为表单字段（POST 表单上传）。该返回值无法自描述协议，
-**已标记 Deprecated，新代码请使用 `GetUploadPlan`**；本节示例保留供存量代码参考。
+以下示例演示按存储类型分别调用 `GetUploadPlan` 生成自描述直传计划并下发前端；
+协议无关的统一用法与前端执行方式见上文「客户端直传（UploadPlan，推荐）」。
+旧三元组接口 `GetPresignURL` 的语义说明保留在本节末尾，供存量代码参考。
 
-#### 阿里云 OSS 预签名上传
+#### 阿里云 OSS 客户端直传
 
 ```go
 package main
@@ -504,23 +504,27 @@ func main() {
         // 创建附件实例
         att := attachment.New(c, baseConfig, ossConfig)
 
-        // 生成预签名上传 URL，有效期 10 分钟
+        // 生成自描述直传计划，有效期 10 分钟
         opts := &remote.PresignOptions{
             Expires:     10 * time.Minute,
             ContentType: "image/jpeg", // 如需限制文件类型，可指定 Content-Type
         }
-        url, headers, err := att.GetPresignURL(c.Request.Context(), "images/2024/01/example.jpg", opts)
+        plan, err := att.GetUploadPlan(c.Request.Context(), "images/2024/01/example.jpg", opts)
         if err != nil {
             c.JSON(400, gin.H{"error": err.Error()})
             return
         }
 
+        // OSS 为 put-url 模式：客户端按 plan.Method 携带 plan.Headers，
+        // 将文件体 PUT 至 plan.URL 即可直传
         c.JSON(200, gin.H{
-            "message": "预签名 URL 生成成功",
+            "message": "预签名上传计划生成成功",
             "data": gin.H{
-                "url":     url,
-                "headers": headers,
-                "method":  "PUT",
+                "mode":       plan.Mode,
+                "method":     plan.Method,
+                "url":        plan.URL,
+                "headers":    plan.Headers,
+                "expires_at": plan.ExpiresAt,
             },
         })
     })
@@ -529,7 +533,7 @@ func main() {
 }
 ```
 
-#### 腾讯云 COS 预签名上传
+#### 腾讯云 COS 客户端直传
 
 ```go
 package main
@@ -577,18 +581,22 @@ func main() {
                 "x-cos-meta-uid": "12345",
             },
         }
-        url, headers, err := att.GetPresignURL(c.Request.Context(), "images/2024/01/example.jpg", opts)
+        plan, err := att.GetUploadPlan(c.Request.Context(), "images/2024/01/example.jpg", opts)
         if err != nil {
             c.JSON(400, gin.H{"error": err.Error()})
             return
         }
 
+        // COS 为 put-url 模式：客户端按 plan.Method 携带 plan.Headers，
+        // 将文件体 PUT 至 plan.URL 即可直传
         c.JSON(200, gin.H{
-            "message": "预签名 URL 生成成功",
+            "message": "预签名上传计划生成成功",
             "data": gin.H{
-                "url":     url,
-                "headers": headers,
-                "method":  "PUT",
+                "mode":       plan.Mode,
+                "method":     plan.Method,
+                "url":        plan.URL,
+                "headers":    plan.Headers,
+                "expires_at": plan.ExpiresAt,
             },
         })
     })
@@ -598,35 +606,44 @@ func main() {
 ```
 
 **注意事项：**
-- 当前仅 `StorageType` 为 `oss`、`cos` 与 `qiniu` 时支持预签名上传；其余存储类型下
-  `GetPresignURL` 返回 `remote.ErrPresignNotSupported`（Deprecated 语义），
-  `GetUploadPlan` 返回 `remote.ErrCapabilityUnsupported`。新增存储类型只需实现
+- 当前仅 `StorageType` 为 `oss`、`cos` 与 `qiniu` 时支持客户端直传；其余存储类型下
+  `GetUploadPlan` 返回包装了 `remote.ErrCapabilityUnsupported` 的错误。新增存储类型只需实现
   `remote.UploadPlanner` 接口即可接入，无需修改上层方法。
-- 客户端需要使用 `PUT` 方法将文件内容上传至返回的 `url`（oss / cos）。
-- 如果生成时指定了 `ContentType` 或 `Metadata`，返回的 `headers` 会包含对应签名头，客户端必须原样携带，否则签名校验会失败。
+- OSS/COS 为 put-url 模式：客户端需使用 `PUT` 方法将文件内容上传至 `plan.URL`。
+- 如果生成时指定了 `ContentType` 或 `Metadata`，`plan.Headers` 会包含对应签名头，客户端必须原样携带，否则签名校验会失败。
 - COS 仅对 `Content-Type` 等特定请求头以及 `x-cos-` 前缀的请求头参与签名。自定义元数据建议使用 `x-cos-meta-` 前缀；若未使用，组件会自动补齐为 `x-cos-meta-{key}`。
 - COS 预签名默认签入 Host，客户端必须使用返回的域名上传，不可改写为其他域名。
 - COS 支持使用永久密钥或 STS 临时密钥生成预签名 URL；使用临时密钥时需在 `COSStruct.Token` 中传入 SessionToken，生成的 URL 会自动携带 `x-cos-security-token`。
 - 预签名有效期最长不超过 7 天（604800 秒），超出会返回错误；`Expires` 为零时默认使用 10 分钟。
 - 远程客户端实例在首次调用时创建并缓存在 `Attachment` 实例中，同一实例重复调用时直接复用，无需重复创建；若运行期间修改了 `RemoteConfig`，会自动重建客户端。
 
-#### 七牛云上传授权（upToken 表单上传，旧接口参考）
+#### 七牛云客户端直传（form-token 模式）
 
-七牛云的认证模型与 OSS/COS 不同：没有「预签名 PUT URL」，服务端只需生成上传凭证（upToken）。旧接口 `GetPresignURL` 对七牛云返回的 `url` 为上传域名（默认 `https://upload.qiniup.com`，可通过 `QiniuStruct.UploadHost` 指定区域域名），返回的 `headers` 实际是**需要随 multipart/form-data 携带的表单字段**（`token`、`key`、`x-qn-meta-*`），而非 HTTP 请求头。新代码请使用 `GetUploadPlan`（`form-token` 模式），表单字段通过 `plan.FormFields` 获取：
+七牛云的认证模型与 OSS/COS 不同：没有「预签名 PUT URL」，服务端只需生成上传凭证（upToken）。
+`GetUploadPlan` 对七牛云返回 `form-token` 模式的计划：`plan.URL` 为上传域名（默认
+`https://upload.qiniup.com`，可通过 `QiniuStruct.UploadHost` 指定区域域名），`plan.FormFields`
+为需要随 multipart/form-data 携带的表单字段（`token`、`key`、`x-qn-meta-*`），文件字段固定为
+`plan.FileField`（`file`）：
 
 ```js
 const form = new FormData();
-for (const [key, value] of Object.entries(formFields)) {
-    form.append(key, value);       // token、key、元数据字段
+for (const [key, value] of Object.entries(plan.form_fields)) {
+    form.append(key, value);        // token、key、元数据字段
 }
-form.append("file", file);         // 文件字段
-await fetch(url, { method: "POST", body: form });
+form.append(plan.file_field, file); // 文件字段
+await fetch(plan.url, { method: plan.method, body: form }); // POST
 ```
 
 七牛云差异说明：
 - `opts.ContentType` 无法签入请求头，组件会将其转换为上传策略的 `mimeLimit` 限制，服务端校验文件真实 MimeType，不匹配时返回 403；
 - 自定义元数据未使用 `x-qn-meta-` 前缀时会自动补齐；
 - 配置使用 `jcbaseGo.QiniuStruct`（AccessKey / SecretKey / Bucket / UploadHost / DownloadDomain / MaxUploadSize），区域无需配置，SDK 会自动探测。
+
+#### 旧三元组接口（Deprecated）
+
+`GetPresignURL` 返回 `(url, headers, error)` 三元组：OSS/COS 的 `headers` 为已签名请求头
+（PUT 上传），七牛云的 `headers` 实为表单字段（POST 表单上传）。该返回值无法自描述协议，
+**已标记 Deprecated，新代码请使用 `GetUploadPlan`**；语义说明保留供存量代码参考。
 
 ### 预签名下载（OSS / COS / 七牛云）
 
