@@ -7,7 +7,8 @@
  *   <div id="captcha-box"></div>
  *   <script>
  *     var captcha = PuzzleCaptcha.mount('#captcha-box', {
- *       onVerified: function (ticket) { /* 拿到一次性票据，随登录请求提交 captcha_ticket */ }
+ *       // 校验通过回调：拿到一次性票据，随登录请求提交 captcha_ticket
+ *       onVerified: function (ticket) {}
  *     });
  *     // 登录失败、票据过期时可调用 captcha.reset() 重新取图
  *   </script>
@@ -318,13 +319,15 @@
         });
       }
 
-      global.document.addEventListener('pointermove', onMove);
-      global.document.addEventListener('pointerup', onUp);
-      global.document.addEventListener('pointercancel', onUp);
+      // 监听器挂到 window：真实指针事件自目标元素冒泡可达，
+      // 且比 setPointerCapture 兼容性更好（iOS Safari 对 pointer capture 存在兼容问题）
+      global.addEventListener('pointermove', onMove);
+      global.addEventListener('pointerup', onUp);
+      global.addEventListener('pointercancel', onUp);
       removeDragListeners = function () {
-        global.document.removeEventListener('pointermove', onMove);
-        global.document.removeEventListener('pointerup', onUp);
-        global.document.removeEventListener('pointercancel', onUp);
+        global.removeEventListener('pointermove', onMove);
+        global.removeEventListener('pointerup', onUp);
+        global.removeEventListener('pointercancel', onUp);
       };
     }
 
