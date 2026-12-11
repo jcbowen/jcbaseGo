@@ -63,6 +63,27 @@ func main() {
 </script>
 ```
 
+### SPA / 前端工程集成（Vue/React 等）
+
+打包型前端不便在模板里写死脚本地址（构建 BASE_URL 因部署而异，如反向代理子路径
+`/merchant/`）。粘合层只需两步：按部署基础路径加载一次脚本，再把挂载请求转发给全局
+入口——组件 UI 与交互全部由脚本自身提供，项目内无需实现任何拼图逻辑：
+
+```ts
+// 粘合层（项目内唯一需要的代码，约 3 行）
+const mountCaptcha = (target: string, options: object) =>
+  (window as any).PuzzleCaptcha
+    .loadScript(`${import.meta.env.BASE_URL}api/auth/captcha.js`) // 非打包工程可用 document.baseURI
+    .then(() => (window as any).PuzzleCaptcha.mount(target, options));
+```
+
+要点：
+
+- `loadScript(src)` 幂等：脚本已就绪时直接 resolve，重复调用不重复注入 `<script>`
+- 脚本按自身 URL 推断接口地址，`loadScript` 的地址带对部署前缀即可，无需配置 `apiBase`
+- 在弹窗/抽屉中挂载时，容器元素须已渲染（Vue 用 `v-if` 就绪后的 `nextTick` 再调 mount），
+  关闭时调用控制器 `destroy()` 清理监听与 DOM
+
 ## 前端挂载选项
 
 | 选项 | 类型 | 说明 |
