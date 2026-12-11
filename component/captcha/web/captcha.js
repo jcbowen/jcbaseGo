@@ -41,7 +41,9 @@
   var STYLE_ID = 'jc-captcha-style';
   var STYLE_CSS = ''
     + '.jc-captcha{width:320px;-webkit-user-select:none;user-select:none;font-family:inherit}'
-    + '.jc-captcha-canvas{position:relative;width:320px;height:160px;border-radius:8px;overflow:hidden;background:#f0f1f5;border:1px solid #e4e7ed}'
+    // touch-action:none 与滑轨手柄保持一致：阻止触摸设备上按住画布拖拽时
+    // 浏览器接管为页面滚动手势（否则会立即触发 pointercancel 导致拖拽中断）
+    + '.jc-captcha-canvas{position:relative;width:320px;height:160px;border-radius:8px;overflow:hidden;background:#f0f1f5;border:1px solid #e4e7ed;touch-action:none}'
     + '.jc-captcha-canvas.is-draggable{cursor:grab}'
     + '.jc-captcha-canvas.is-draggable:active{cursor:grabbing}'
     + '.jc-captcha-canvas img{position:absolute;top:0;left:0;display:block;pointer-events:none;-webkit-user-drag:none}'
@@ -289,13 +291,14 @@
         pushSample(ev);
       }
 
-      // onUp 松开滑块，发起服务端校验
-      function onUp() {
+      // endDrag 结束拖拽：松手（submit=true）发起服务端校验；
+      // 系统手势打断（submit=false，如浏览器接管滚动/来电打断）视为未完成拖拽，直接归位
+      function endDrag(submit) {
         removeDragListeners();
         removeDragListeners = null;
 
-        // 拖拽距离过短视为误触，直接归位不消耗校验次数
-        if (dragX < MIN_DRAG_DISTANCE) {
+        // 误触（距离过短）或被系统手势打断：直接归位，不消耗校验次数
+        if (!submit || dragX < MIN_DRAG_DISTANCE) {
           dragX = 0;
           setStatus('idle');
           return;
@@ -322,15 +325,22 @@
         });
       }
 
+      // onUp 松开滑块：正常完成拖拽，发起服务端校验
+      function onUp() { endDrag(true); }
+
+      // onCancel 系统手势打断（touch-action 已阻止绝大多数场景，此处兜底）：
+      // 不提交校验，直接归位，避免半截轨迹被服务端误判为脚本行为
+      function onCancel() { endDrag(false); }
+
       // 监听器挂到 window：真实指针事件自目标元素冒泡可达，
       // 且比 setPointerCapture 兼容性更好（iOS Safari 对 pointer capture 存在兼容问题）
       global.addEventListener('pointermove', onMove);
       global.addEventListener('pointerup', onUp);
-      global.addEventListener('pointercancel', onUp);
+      global.addEventListener('pointercancel', onCancel);
       removeDragListeners = function () {
         global.removeEventListener('pointermove', onMove);
         global.removeEventListener('pointerup', onUp);
-        global.removeEventListener('pointercancel', onUp);
+        global.removeEventListener('pointercancel', onCancel);
       };
     }
 
