@@ -54,8 +54,6 @@ const (
 	BanWindow = 10 * time.Minute
 	// BanDuration 触发阈值后的临时封禁时长
 	BanDuration = 5 * time.Minute
-	// cleanupInterval 过期数据清理周期
-	cleanupInterval = 30 * time.Second
 )
 
 // 语义化错误，调用方可据此映射为不同的 HTTP 提示
