@@ -359,37 +359,9 @@
     };
   }
 
-  /**
-   * loadScript 按需加载验证码脚本（SPA / 前端工程粘合入口，2026-12-11）。
-   *
-   * 原生页面可直接 <script src> 引入；打包型前端（Vue/React）不便在模板里写死脚本地址
-   * （构建 BASE_URL 因部署而异），由项目粘合层调用本方法按需加载一次后再 mount。
-   *
-   * 参数：
-   *   - src: 脚本地址（通常为后端下发的 /captcha.js 完整地址，含部署前缀）
-   *
-   * 返回值：
-   *   - Promise<void>: 脚本就绪（全局 PuzzleCaptcha 可用）后 resolve
-   * 异常：
-   *   - 脚本加载失败时 Promise 进入 rejected
-   *
-   * 使用示例：
-   *   PuzzleCaptcha.loadScript('/api/auth/captcha.js').then(function () {
-   *     PuzzleCaptcha.mount('#captcha-box', { onVerified: function (ticket) {} });
-   *   });
-   */
-  function loadScript(src) {
-    return new Promise(function (resolve, reject) {
-      if (global.PuzzleCaptcha && global.PuzzleCaptcha.mount) { resolve(); return; }
-      var s = document.createElement('script');
-      s.src = src;
-      s.dataset.jcCaptcha = '1'; // 幂等标记：便于排查重复注入，重载由全局判断兜底
-      s.onload = function () { resolve(); };
-      s.onerror = function () { reject(new Error('验证码脚本加载失败: ' + src)); };
-      document.head.appendChild(s);
-    });
-  }
-
-  // 暴露全局入口：window.PuzzleCaptcha.{ mount, loadScript }
-  global.PuzzleCaptcha = { mount: mount, loadScript: loadScript };
+  // 暴露全局入口：window.PuzzleCaptcha.mount
+  // （注意：本文件必须经 <script src> 标签加载——接口地址推断依赖加载阶段的
+  // document.currentScript，动态 import / 运行时 eval 均拿不到 currentScript；
+  // SPA 工程的引导片段见 README「SPA / 前端工程集成」）
+  global.PuzzleCaptcha = { mount: mount };
 })(typeof window !== 'undefined' ? window : this);
