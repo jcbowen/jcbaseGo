@@ -225,8 +225,9 @@ func SetFieldDefault(model interface{}, fieldName string, value string, aliasKey
 //
 // 返回值：
 //   - bool：是否为空值
+//
 // 说明：字符串零值除空串外，还包括 MySQL 零日期占位值
-//（"0000-00-00 00:00:00" / "0000-00-00"）。
+// （"0000-00-00 00:00:00" / "0000-00-00"）。
 // 业务模型常以 "0000-00-00 00:00:00" 作为 default 标签默认值，
 // 若从 Redis/JSON 反序列化恢复，字段会带着该占位值，
 // 若不算零值，BeforeCreate/BeforeUpdate 的时间戳填充会被跳过，
