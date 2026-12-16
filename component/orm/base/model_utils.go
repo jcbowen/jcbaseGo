@@ -225,10 +225,17 @@ func SetFieldDefault(model interface{}, fieldName string, value string, aliasKey
 //
 // 返回值：
 //   - bool：是否为空值
+// 说明：字符串零值除空串外，还包括 MySQL 零日期占位值
+//（"0000-00-00 00:00:00" / "0000-00-00"）。
+// 业务模型常以 "0000-00-00 00:00:00" 作为 default 标签默认值，
+// 若从 Redis/JSON 反序列化恢复，字段会带着该占位值，
+// 若不算零值，BeforeCreate/BeforeUpdate 的时间戳填充会被跳过，
+// 导致 created/updated 落库为 0000-00-00（无审计痕迹）。
 func isZeroValue(v reflect.Value) bool {
 	switch v.Kind() {
 	case reflect.String:
-		return v.String() == ""
+		s := v.String()
+		return s == "" || s == "0000-00-00 00:00:00" || s == "0000-00-00"
 	case reflect.Struct:
 		return v.Type().String() == "time.Time" && v.Interface().(time.Time).IsZero()
 	case reflect.Ptr:
