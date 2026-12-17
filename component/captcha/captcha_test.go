@@ -417,7 +417,7 @@ func TestPickDecoyRect(t *testing.T) {
 	for gapY := gapYMin; gapY <= gapYMax; gapY++ {
 		x, y, ok := pickDecoyRect(gapY)
 		if !ok {
-			continue // 重试上限内无合法落点属于允许结果
+			continue // 仅两带均空才返回失败，合法 gapY 区间内不会发生
 		}
 		covered++
 

@@ -29,9 +29,8 @@ const (
 // 诱饵阴影参数：与真缺口同形状、同尺寸、同深浅，但强制异行（垂直不重叠）——
 // 真缺口永远在拼图滑动的行上，人眼按行即可分辨，避免同行双阴影对真人的干扰
 const (
-	decoyXMin        = puzzleWidth + 8 // 诱饵左边界下限：避开拼图块初始覆盖区，保证开局可见
-	decoyMargin      = 8               // 诱饵距底图边缘的最小间距（像素）
-	decoyPickRetries = 40              // 诱饵位置随机重试上限，全部失败则本次不放诱饵
+	decoyXMin   = puzzleWidth + 8 // 诱饵左边界下限：避开拼图块初始覆盖区，保证开局可见
+	decoyMargin = 8               // 诱饵距底图边缘的最小间距（像素）
 )
 
 // challengeImage 单次挑战生成的图像产物
@@ -329,7 +328,7 @@ func punchGap(bg *image.RGBA, x0, y0 int, mask *image.Alpha, st gapStyle) {
 // 但强制与真缺口异行（垂直方向不重叠）——
 // 真缺口永远在拼图滑动的行上，人眼按行即可分辨，避免同行双阴影对真人的干扰；
 // 形状/尺寸线索对「截图找暗块」式低端机器人仍然有效（需轮廓匹配才能排除）
-// 随机位置在重试上限内找不到合法落点时，本次不放诱饵（不影响正确答案）
+// 合法 gapY 下恒能找到落点（上下合法带并集覆盖全区间），每次取图均放置诱饵
 //
 // 参数：
 //   - bg: 底图
@@ -345,10 +344,11 @@ func drawDecoy(bg *image.RGBA, gapY int, mask *image.Alpha, st gapStyle) {
 // pickDecoyRect 为诱饵阴影随机选取一个合法落点
 // 约束：与真缺口行垂直不重叠（诱饵行整体位于真缺口行上方或下方）、
 // 完整落在底图内（留 margin）、避开拼图块初始覆盖区（decoyXMin）
-// 随机重试上限内找不到合法落点时返回 ok=false，本次不放诱饵
-// 覆盖性：真缺口 gapY ∈ [gapYMin, gapYMax]，诱饵 y 可选带为 [decoyMargin, bgHeight-pieceSize-decoyMargin]；
-// 当 gapY ≥ 53 时上方带非空（y ≤ gapY-pieceSize），当 gapY ≤ 63 时下方带非空（y ≥ gapY+pieceSize），
-// 两个条件并集覆盖全部合法 gapY，每次取图均能找到诱饵落点
+// 实现：直接在合法 y 区间内随机，而非全带随机后拒绝重试——
+// 中间位置的 gapY 合法带极窄（如 gapY=62 时仅 14/101），拒绝重试存在可观测的失败概率
+// 覆盖性：真缺口 gapY ∈ [gapYMin, gapYMax]，当 gapY ≥ 53 时上方带非空（y ≤ gapY-pieceSize），
+// 当 gapY ≤ 63 时下方带非空（y ≥ gapY+pieceSize），两个条件并集覆盖全部合法 gapY，
+// 因此 ok=false 仅在两带同时为空时出现，合法 gapY 下不会发生，每次取图必有诱饵落点
 //
 // 参数：
 //   - gapY: 真缺口左上角纵坐标（底图坐标系）
@@ -356,17 +356,23 @@ func drawDecoy(bg *image.RGBA, gapY int, mask *image.Alpha, st gapStyle) {
 // 返回值：
 //   - int: 诱饵蒙版左上角横坐标（ok=true 时有效）
 //   - int: 诱饵蒙版左上角纵坐标（ok=true 时有效）
-//   - bool: 是否找到合法落点
+//   - bool: 是否找到合法落点（合法 gapY 下恒为 true）
 func pickDecoyRect(gapY int) (int, int, bool) {
-	for i := 0; i < decoyPickRetries; i++ {
-		x := randInt(decoyXMin, bgWidth-puzzleWidth-decoyMargin)
-		y := randInt(decoyMargin, bgHeight-pieceSize-decoyMargin)
-		// 与真缺口行垂直不重叠：诱饵行整体位于真缺口行上方或下方
-		if y+pieceSize < gapY || y > gapY+pieceSize {
-			return x, y, true
-		}
+	// 与真缺口行垂直不重叠要求 y+pieceSize < gapY 或 y > gapY+pieceSize（严格不等），
+	// 故上方带上界为 gapY-pieceSize-1，下方带下界为 gapY+pieceSize+1
+	upperMin, upperMax := decoyMargin, gapY-pieceSize-1
+	lowerMin, lowerMax := gapY+pieceSize+1, bgHeight-pieceSize-decoyMargin
+	upperOK := upperMax >= upperMin
+	lowerOK := lowerMax >= lowerMin
+	if !upperOK && !lowerOK {
+		return 0, 0, false
 	}
-	return 0, 0, false
+
+	// 两侧均可用时随机选一侧（保持诱饵分布随机性），再在选中带内均匀取 y
+	if upperOK && (!lowerOK || randInt(0, 1) == 0) {
+		return randInt(decoyXMin, bgWidth-puzzleWidth-decoyMargin), randInt(upperMin, upperMax), true
+	}
+	return randInt(decoyXMin, bgWidth-puzzleWidth-decoyMargin), randInt(lowerMin, lowerMax), true
 }
 
 // cutPuzzle 从底图中按蒙版裁切拼图块，并给边缘加一圈高光提升辨识度
