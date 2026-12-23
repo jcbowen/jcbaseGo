@@ -52,16 +52,18 @@ func TestAliyunSignGolden(t *testing.T) {
 		"TemplateParam": `{"code":"8888"}`,
 	})
 	headers := map[string]string{
-		"host":                  "dysmsapi.aliyuncs.com",
-		"x-acs-action":          "SendSms",
-		"x-acs-version":         "2017-05-25",
-		"x-acs-date":            "20260102T150405Z",
+		"host":          "dysmsapi.aliyuncs.com",
+		"x-acs-action":  "SendSms",
+		"x-acs-version": "2017-05-25",
+		// 官方规定 ISO 8601 格式 yyyy-MM-ddTHH:mm:ssZ；x-acs-content-sha256 为官方必选头（GET 空体哈希）
+		"x-acs-date":            "2026-01-02T15:04:05Z",
 		"x-acs-signature-nonce": "abc123",
+		"x-acs-content-sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 	}
 
 	got := d.sign("GET", query, headers)
-	want := "ACS3-HMAC-SHA256 Credential=testid, SignedHeaders=host;x-acs-action;x-acs-date;x-acs-signature-nonce;x-acs-version, " +
-		"Signature=7a67dab111bb05559b29669307e5914d683969bd43d81755361b67e48c26d99b"
+	want := "ACS3-HMAC-SHA256 Credential=testid,SignedHeaders=host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version," +
+		"Signature=4e8179e5c65e59f6aa64c3e7c38b4d92e95272f8d07458681e3a93ab1c7772c2"
 	if got != want {
 		t.Fatalf("签名不一致\n got: %s\nwant: %s", got, want)
 	}
@@ -139,10 +141,34 @@ func TestAliyunSendHostConsistency(t *testing.T) {
 		"x-acs-version":         got.Header.Get("X-Acs-Version"),
 		"x-acs-date":            got.Header.Get("X-Acs-Date"),
 		"x-acs-signature-nonce": got.Header.Get("X-Acs-Signature-Nonce"),
+		"x-acs-content-sha256":  got.Header.Get("X-Acs-Content-Sha256"),
 	}
 	rebuilt := d.sign(http.MethodGet, got.URL.Query(), headers)
 	if rebuilt != got.Header.Get("Authorization") {
 		t.Fatalf("签名 host 与实际发送 Host 不一致\n rebuilt: %s\n   sent: %s", rebuilt, got.Header.Get("Authorization"))
+	}
+}
+
+// TestAliyunParamErrorCodeAndNilParams 校验两处官方文档对齐修复：
+// 1. 官方错误码 isv.TEMPLATE_MISSING_PARAMETERS（注意复数）应被归类为参数错误，立即失败不切换账号
+// 2. TemplateParams 为 nil 时 TemplateParam 应发送 "{}" 而非 json.Marshal(nil) 得到的 "null"
+func TestAliyunParamErrorCodeAndNilParams(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("解析查询参数失败: %v", err)
+		}
+		if got := r.Form.Get("TemplateParam"); got != "{}" {
+			t.Fatalf("nil 模板变量应发送 {}, got %s", got)
+		}
+		_, _ = w.Write([]byte(`{"Code":"isv.TEMPLATE_MISSING_PARAMETERS","Message":"模板变量中存在未赋值变量"}`))
+	}))
+	defer srv.Close()
+
+	d := &AliyunDriver{AccessKeyId: "testid", AccessKeySecret: "testsecret", Endpoint: srv.URL}
+	_, err := d.Send(context.Background(), Request{Phone: "13800138000", SignName: "签名", TemplateCode: "SMS_1"})
+	var perr *ParamError
+	if !errors.As(err, &perr) {
+		t.Fatalf("官方错误码 isv.TEMPLATE_MISSING_PARAMETERS 应归类为参数错误, got %v", err)
 	}
 }
 

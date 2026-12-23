@@ -19,13 +19,18 @@ import (
 // aliyunEndpoint 阿里云短信 API 入口（短信服务统一入口，无需按地域区分）
 const aliyunEndpoint = "https://dysmsapi.aliyuncs.com/"
 
+// aliyunEmptyPayloadHash 空请求体的 SHA256 十六进制值（官方规定值）
+// 本驱动为 GET 请求、无请求体，x-acs-content-sha256 头与签名规范化请求中的负载哈希共用此值
+const aliyunEmptyPayloadHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
 // aliyunParamErrorCodes 阿里云侧参数类错误码：重试或换账号也不会成功，立即失败
+// 错误码以官方《国内消息 API 错误码》页面为准
 var aliyunParamErrorCodes = map[string]bool{
-	"isv.MOBILE_NUMBER_ILLEGAL":  true, // 手机号非法
-	"isv.SMS_SIGNATURE_ILLEGAL":  true, // 签名未通过审核或不存在
-	"isv.SMS_TEMPLATE_ILLEGAL":   true, // 模板未通过审核或不存在
-	"isv.TEMPLATE_MISSING_PARAM": true, // 模板变量缺失
-	"isv.SIGN_NAME_ILLEGAL":      true, // 签名名称非法
+	"isv.MOBILE_NUMBER_ILLEGAL":       true, // 手机号非法
+	"isv.SMS_SIGNATURE_ILLEGAL":       true, // 签名未通过审核或不存在
+	"isv.SMS_TEMPLATE_ILLEGAL":        true, // 模板未通过审核或不存在
+	"isv.TEMPLATE_MISSING_PARAMETERS": true, // 模板变量缺失
+	"isv.SIGN_NAME_ILLEGAL":           true, // 签名名称非法
 }
 
 // AliyunDriver 阿里云短信驱动：直接调用运营商接口并自行实现 ACS3-HMAC-SHA256 签名
@@ -71,6 +76,10 @@ func (d *AliyunDriver) Send(ctx context.Context, req Request) (*Result, error) {
 	if err != nil {
 		return nil, &ParamError{Reason: "模板变量序列化失败: " + err.Error()}
 	}
+	// json.Marshal(nil map) 输出 "null"，官方要求 JSON 对象字符串，nil 兜底为空对象
+	if req.TemplateParams == nil {
+		templateParam = []byte("{}")
+	}
 
 	query := url.Values{}
 	query.Set("Action", "SendSms")
@@ -90,11 +99,13 @@ func (d *AliyunDriver) Send(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	headers := map[string]string{
-		"host":                  endpointHost(endpoint),
-		"x-acs-action":          "SendSms",
-		"x-acs-version":         "2017-05-25",
-		"x-acs-date":            now().UTC().Format("20060102T150405Z"),
+		"host":          endpointHost(endpoint),
+		"x-acs-action":  "SendSms",
+		"x-acs-version": "2017-05-25",
+		// 官方规定 x-acs-date 为 ISO 8601 的 yyyy-MM-ddTHH:mm:ssZ 格式（如 2018-01-01T12:00:00Z）
+		"x-acs-date":            now().UTC().Format("2006-01-02T15:04:05Z"),
 		"x-acs-signature-nonce": nonce(),
+		"x-acs-content-sha256":  aliyunEmptyPayloadHash, // GET 空请求体的负载哈希，官方必选头
 	}
 	headers["Authorization"] = d.sign("GET", query, headers)
 
@@ -192,15 +203,14 @@ func (d *AliyunDriver) sign(method string, query url.Values, headers map[string]
 	}
 	signedHeaders := strings.Join(signedNames, ";")
 
-	// 规范请求：方法、URI、查询串、头、已签名头列表、请求体哈希（GET 请求体为空）
-	payloadHash := sha256.Sum256(nil)
+	// 规范请求：方法、URI、查询串、头、已签名头列表、请求体哈希（GET 请求体为空，哈希为官方规定值）
 	canonicalRequest := strings.Join([]string{
 		method,
 		"/",
 		canonicalQuery.String(),
 		canonicalHeaders.String(),
 		signedHeaders,
-		hex.EncodeToString(payloadHash[:]),
+		aliyunEmptyPayloadHash,
 	}, "\n")
 
 	// 待签串：算法名 + 规范请求哈希
@@ -212,7 +222,8 @@ func (d *AliyunDriver) sign(method string, query url.Values, headers map[string]
 	mac.Write([]byte(stringToSign))
 	signature := hex.EncodeToString(mac.Sum(nil))
 
-	return fmt.Sprintf("ACS3-HMAC-SHA256 Credential=%s, SignedHeaders=%s, Signature=%s",
+	// Authorization 头本身不参与签名，但格式必须与官方一致：键值对用逗号连接，逗号后不加空格
+	return fmt.Sprintf("ACS3-HMAC-SHA256 Credential=%s,SignedHeaders=%s,Signature=%s",
 		d.AccessKeyId, signedHeaders, signature)
 }
 
