@@ -147,6 +147,12 @@ jcbaseGo/
 │   │   └── serializer.go       # 统一序列化器（结构体转 map、时间、ID 加密）
 │   ├── snowflake/              # ❄️ 雪花算法分布式 ID
 │   │   └── snowflake.go        # Snowflake ID 生成器
+│   ├── sms/                    # 📱 短信发送组件（阿里云/腾讯云，多账号发送链故障转移）
+│   │   ├── sms.go              # Manager 主流程（发送链、模板映射、熔断）
+│   │   ├── config.go           # 配置定义（JSON/YAML/INI 三格式）
+│   │   ├── driver_aliyun.go    # 阿里云驱动（ACS3-HMAC-SHA256 自签名）
+│   │   ├── driver_tencent.go   # 腾讯云驱动（TC3-HMAC-SHA256 自签名）
+│   │   └── README.md           # 组件文档
 │   ├── timezone/               # 🌏 时区格式化（UTC ↔ 北京时间）
 │   │   └── timezone.go         # 时区工具与 Formatter
 │   ├── tlsconfig/              # 🔒 TLS 配置管理读取

@@ -6,7 +6,7 @@
 
 - **零素材、零第三方绘图依赖**：底图由程序化绘制生成（双色渐变 + 半透明圆形 + 斜向色带），仅依赖 Go 标准库，无许可证风险
 - **答案不出服务端**：缺口位置仅存于服务端存储，前端只获得图片与验证码 ID
-- **一次性票据**：校验通过签发绑定客户端 IP 的 ticket，登录接口原子消费，消费后立即失效；IP 不匹配的尝试不销毁票据
+- **一次性票据**：校验通过签发绑定键（默认客户端 IP，可自定义）的 ticket，登录接口原子消费，消费后立即失效；键不匹配的尝试不销毁票据
 - **多层反脚本**：拖拽轨迹行为校验（时长/加减速/非匀速）、取图→校验最小时间熵、按 IP 限频、失败累计临时封禁
 - **图像对抗**：拼图形状（圆/方/三角齿）与缺口阴影参数逐次随机化，附「三一致」诱饵阴影（同形/同尺寸/同深浅、强制异行）
 - **内嵌前端**：`web/captcha.js` 经 `go:embed` 编译进二进制，纯原生 JS（无框架、无构建），按脚本自身 URL 推断接口地址，天然兼容反向代理子路径部署
@@ -26,14 +26,16 @@ import (
 func main() {
     r := gin.Default()
 
-    // 管理器需与登录接口共享同一实例（票据全局唯一）
+    // 管理器与处理器均需与登录接口共享同一实例（票据全局唯一）
     mgr := captcha.NewManager()
     defer mgr.Close()
 
     // 注册路由：GET /captcha、POST /captcha/verify、GET /captcha.js
-    captcha.NewHandlers(mgr).RegisterRoutes(r.Group("/auth"))
+    h := captcha.NewHandlers(mgr)
+    h.RegisterRoutes(r.Group("/auth"))
 
-    // 登录接口消费票据
+    // 登录接口消费票据：必须使用 h.BindKey(c) 获取绑定键，
+    // 与取图/校验接口的提取逻辑（含回落规则）保持一致
     r.POST("/auth/login", func(c *gin.Context) {
         var req struct {
             CaptchaTicket string `json:"captcha_ticket" binding:"required"`
@@ -42,7 +44,7 @@ func main() {
             c.JSON(400, gin.H{"message": "参数错误"})
             return
         }
-        if !mgr.ConsumeTicket(c.ClientIP(), req.CaptchaTicket) {
+        if !mgr.ConsumeTicket(h.BindKey(c), req.CaptchaTicket) {
             c.JSON(400, gin.H{"message": "请先完成拼图验证"})
             return
         }
@@ -146,6 +148,22 @@ mgr := captcha.NewManager(
 
 路由调试开关：`captcha.WithDebugAnswer(true)` 会在取图响应中附带正确偏移量（`debug_move_x`），仅供本地/测试环境自动化联调，**release 环境严禁开启**。
 
+### 自定义绑定键（WithBindKeyFunc）
+
+默认绑定键为客户端 IP。移动网络下出口 IP 易变化，App 场景可改为客户端设备标识：
+
+```go
+h := captcha.NewHandlers(mgr, captcha.WithBindKeyFunc(func(c *gin.Context) string {
+    return c.GetHeader("X-Device-Id")
+}))
+```
+
+规则与配合要求：
+
+- 提取函数返回空串时自动回落为客户端 IP，与不设置本选项时的行为一致
+- 限频、封禁与票据绑定均使用该键；**登录接口消费票据必须用 `h.BindKey(c)`** 取键（含回落逻辑），
+  手工复刻提取逻辑容易遗漏空值回落导致票据无法消费
+
 ## 多实例部署
 
 验证码与票据状态经 `Store` 接口存取，默认实现为进程内存（单实例）。多实例部署时实现基于 Redis 等共享存储的 `Store` 并注入：
@@ -165,4 +183,5 @@ mgr := captcha.NewManager(captcha.WithStore(myRedisStore{client: rdb}))
 ## 安全须知
 
 - `web/captcha.js` 默认按 `{code, message, data}` 约定解析响应，响应格式不同的项目传入 `parse` 自定义
-- 票据绑定签发 IP，登录接口消费时务必使用同一 `c.ClientIP()`，且反代层不要透传伪造的 `X-Forwarded-For`
+- 票据绑定签发时的绑定键（默认客户端 IP），登录接口消费时务必使用 `h.BindKey(c)` 获取同一键；
+  未自定义绑定键时即 `c.ClientIP()`，且反代层不要透传伪造的 `X-Forwarded-For`
