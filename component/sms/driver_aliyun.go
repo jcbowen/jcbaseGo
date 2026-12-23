@@ -3,6 +3,7 @@ package sms
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -29,10 +30,10 @@ var aliyunParamErrorCodes = map[string]bool{
 
 // AliyunDriver 阿里云短信驱动：直接调用运营商接口并自行实现 ACS3-HMAC-SHA256 签名
 type AliyunDriver struct {
-	AccessKeyId     string        // 阿里云 AccessKey ID
-	AccessKeySecret string        // 阿里云 AccessKey Secret
-	Client          *http.Client  // HTTP 客户端；为空时使用默认客户端
-	Endpoint        string        // API 入口；为空时用 aliyunEndpoint，测试可注入
+	AccessKeyId     string           // 阿里云 AccessKey ID
+	AccessKeySecret string           // 阿里云 AccessKey Secret
+	Client          *http.Client     // HTTP 客户端；为空时使用默认客户端
+	Endpoint        string           // API 入口；为空时用 aliyunEndpoint，测试可注入
 	Now             func() time.Time // 时间源；为空时用 time.Now，测试可注入
 	Nonce           func() string    // 随机串源；为空时用时间戳+固定后缀，测试可注入
 }
@@ -85,11 +86,11 @@ func (d *AliyunDriver) Send(ctx context.Context, req Request) (*Result, error) {
 	}
 	nonce := d.Nonce
 	if nonce == nil {
-		nonce = func() string { return fmt.Sprintf("%d%d", now().UnixNano(), randomSuffix()) }
+		nonce = func() string { return fmt.Sprintf("%d%s", now().UnixNano(), randomSuffix()) }
 	}
 
 	headers := map[string]string{
-		"host":                  strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://"),
+		"host":                  endpointHost(endpoint),
 		"x-acs-action":          "SendSms",
 		"x-acs-version":         "2017-05-25",
 		"x-acs-date":            now().UTC().Format("20060102T150405Z"),
@@ -103,6 +104,11 @@ func (d *AliyunDriver) Send(ctx context.Context, req Request) (*Result, error) {
 		return nil, err
 	}
 	for k, v := range headers {
+		// host 不放进 Header：Go transport 忽略 Header 中的 host 条目，实际 Host 取自 URL 主机名；
+		// 签名用的 host 已由 endpointHost 从同一 endpoint 推导，两边天然一致
+		if k == "host" {
+			continue
+		}
 		httpReq.Header.Set(k, v)
 	}
 
@@ -236,11 +242,32 @@ func truncateBody(body []byte) string {
 	return s
 }
 
-// randomSuffix 返回进程内随机的短后缀，配合时间戳生成签名 nonce
+// endpointHost 从 endpoint 推导签名与请求使用的主机名：去协议前缀、路径与尾斜杠，
+// 保证带尾斜杠或带路径的 endpoint 不会污染 host 值（阿里云与腾讯云驱动共用）。
+// 保留端口：签名 host 必须与实际请求的 Host 头（含端口）一致
+//
+// 参数：
+//   - endpoint: API 入口，如 "https://dysmsapi.aliyuncs.com/"
 //
 // 返回值：
-//   - int: 随机短整数
-func randomSuffix() int {
-	// math/rand 无需播种；签名 nonce 只要求唯一性，不要求密码学强度
-	return int(time.Now().UnixNano() % 1000)
+//   - string: 主机名，如 "dysmsapi.aliyuncs.com"（自定义端口时含端口）
+func endpointHost(endpoint string) string {
+	if u, err := url.Parse(endpoint); err == nil && u.Host != "" {
+		return u.Host
+	}
+	// url.Parse 失败时兜底：手工去协议前缀与尾斜杠
+	return strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://"), "/")
+}
+
+// randomSuffix 返回进程内随机短后缀，配合时间戳生成签名 nonce
+// 使用 crypto/rand：阿里云拒绝 15 分钟内重复的 nonce，同一时间戳下后缀必须尽量不重复
+//
+// 返回值：
+//   - string: 4 位十六进制随机串（65536 种取值）；熵源失败时回落为时间戳取模
+func randomSuffix() string {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%04d", time.Now().UnixNano()%10000)
+	}
+	return hex.EncodeToString(b[:])
 }

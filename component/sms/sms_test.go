@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -16,10 +19,10 @@ import (
 
 // fakeDriver 测试用假驱动：按预设返回成功或失败
 type fakeDriver struct {
-	name    string   // 驱动名
-	fail    error    // 每次调用返回的错误；为 nil 时成功
-	calls   int      // 累计调用次数
-	lastReq Request  // 最近一次收到的请求
+	name    string  // 驱动名
+	fail    error   // 每次调用返回的错误；为 nil 时成功
+	calls   int     // 累计调用次数
+	lastReq Request // 最近一次收到的请求
 }
 
 // Name 返回驱动名
@@ -71,10 +74,11 @@ func TestTencentSignGolden(t *testing.T) {
 	// 请求体与驱动 Send 的 json.Marshal 输出一致（Go 对 map 按 key 升序输出）
 	payload := map[string]interface{}{
 		"PhoneNumberSet":   []string{"+8613800138000"},
-		"TemplateID":       "1234567",
-		"TemplateParamSet": []string{"8888"},
-		"SignName":         "签名",
 		"SessionContext":   "",
+		"SignName":         "签名",
+		"SmsSdkAppId":      "1400006666",
+		"TemplateId":       "1234567",
+		"TemplateParamSet": []string{"8888"},
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -89,9 +93,120 @@ func TestTencentSignGolden(t *testing.T) {
 	// ts=1767225600 对应 2026-01-01T00:00:00Z
 	got := d.sign("POST", headers, body, 1767225600, "ap-guangzhou")
 	want := "TC3-HMAC-SHA256 Credential=testid/2026-01-01/sms/tc3_request, SignedHeaders=content-type;host;x-tc-action, " +
-		"Signature=a7f48a1862ef57b50a14a163a74d190e4d9eb368ef892eee60b905eb26192080"
+		"Signature=1cbb255806c6e8b6120941f6f4c23f31816db750a64e3204caf153628ea05db8"
 	if got != want {
 		t.Fatalf("签名不一致\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// TestAliyunSendHostConsistency 校验 Send 走完整 HTTP 路径时，签名 host 与服务端实际收到的 Host 一致
+// Endpoint 带尾斜杠模拟默认配置形态：修复前签名 host 残留斜杠，与服务端收到的 Host 必然不一致导致验签必败
+func TestAliyunSendHostConsistency(t *testing.T) {
+	fixed := time.Date(2026, 1, 2, 15, 4, 5, 0, time.UTC)
+	gotC := make(chan *http.Request, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotC <- r
+		_, _ = w.Write([]byte(`{"Code":"OK","BizId":"biz-1","RequestId":"req-1"}`))
+	}))
+	defer srv.Close()
+
+	d := &AliyunDriver{
+		AccessKeyId: "testid", AccessKeySecret: "testsecret",
+		Endpoint: srv.URL + "/", // 尾斜杠：与默认 aliyunEndpoint 形态一致
+		Now:      func() time.Time { return fixed },
+		Nonce:    func() string { return "abc123" },
+	}
+	res, err := d.Send(context.Background(), Request{
+		Phone: "13800138000", SignName: "签名", TemplateCode: "SMS_1",
+		TemplateParams: map[string]string{"code": "8888"},
+	})
+	if err != nil {
+		t.Fatalf("Send 应成功: %v", err)
+	}
+	if res.MessageID != "biz-1" {
+		t.Fatalf("应解析出运营商消息 ID, got %+v", res)
+	}
+
+	got := <-gotC
+	if strings.Contains(got.Host, "/") {
+		t.Fatalf("实际发送的 Host 不应包含斜杠, got %q", got.Host)
+	}
+
+	// 用服务端实际收到的头与 Host 重算签名：与实际发送的 Authorization 一致才算修复
+	headers := map[string]string{
+		"host":                  got.Host,
+		"x-acs-action":          got.Header.Get("X-Acs-Action"),
+		"x-acs-version":         got.Header.Get("X-Acs-Version"),
+		"x-acs-date":            got.Header.Get("X-Acs-Date"),
+		"x-acs-signature-nonce": got.Header.Get("X-Acs-Signature-Nonce"),
+	}
+	rebuilt := d.sign(http.MethodGet, got.URL.Query(), headers)
+	if rebuilt != got.Header.Get("Authorization") {
+		t.Fatalf("签名 host 与实际发送 Host 不一致\n rebuilt: %s\n   sent: %s", rebuilt, got.Header.Get("Authorization"))
+	}
+}
+
+// TestTencentSendHostConsistency 校验腾讯云 Send 走完整 HTTP 路径时：
+// Host 合法无斜杠、签名与实际 Host 一致、payload 含官方必填参数 SmsSdkAppId 且模板键名为 TemplateId
+func TestTencentSendHostConsistency(t *testing.T) {
+	fixed := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	type captured struct {
+		req  *http.Request
+		body []byte
+	}
+	gotC := make(chan captured, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotC <- captured{req: r, body: body}
+		_, _ = w.Write([]byte(`{"Response":{"SendStatusSet":[{"SerialNo":"sn-1","PhoneNumber":"+8613800138000","Code":"Ok","Message":"send success"}],"RequestId":"req-1"}}`))
+	}))
+	defer srv.Close()
+
+	d := &TencentDriver{
+		SecretId: "testid", SecretKey: "testsecret", SdkAppId: "1400006666", Region: "ap-guangzhou",
+		Endpoint: srv.URL + "/", // 尾斜杠：与默认 tencentEndpoint 形态一致
+		Now:      func() time.Time { return fixed },
+	}
+	res, err := d.Send(context.Background(), Request{
+		Phone: "13800138000", SignName: "签名", TemplateCode: "1234567",
+		TemplateParams: map[string]string{"0": "8888"},
+	})
+	if err != nil {
+		t.Fatalf("Send 应成功: %v", err)
+	}
+	if res.MessageID != "sn-1" {
+		t.Fatalf("应解析出运营商消息 ID, got %+v", res)
+	}
+
+	got := <-gotC
+	if strings.Contains(got.req.Host, "/") {
+		t.Fatalf("实际发送的 Host 不应包含斜杠, got %q", got.req.Host)
+	}
+
+	// payload 字段完整性：官方必填参数与键名大小写敏感
+	var payload map[string]interface{}
+	if err := json.Unmarshal(got.body, &payload); err != nil {
+		t.Fatalf("请求体应为合法 JSON: %v", err)
+	}
+	if payload["SmsSdkAppId"] != "1400006666" {
+		t.Fatalf("payload 缺少官方必填参数 SmsSdkAppId: %s", got.body)
+	}
+	if payload["TemplateId"] != "1234567" {
+		t.Fatalf("模板键名应为 TemplateId（2021-01-11 版本）: %s", got.body)
+	}
+	if _, has := payload["TemplateID"]; has {
+		t.Fatal("payload 不应再使用旧版键名 TemplateID")
+	}
+
+	// 用服务端实际收到的头与 Host 重算签名（x-tc-action 按规范取小写参与签名）
+	headers := map[string]string{
+		"content-type": got.req.Header.Get("Content-Type"),
+		"host":         got.req.Host,
+		"x-tc-action":  strings.ToLower(got.req.Header.Get("X-Tc-Action")),
+	}
+	rebuilt := d.sign(http.MethodPost, headers, got.body, fixed.Unix(), got.req.Header.Get("X-Tc-Region"))
+	if rebuilt != got.req.Header.Get("Authorization") {
+		t.Fatalf("签名 host 与实际发送 Host 不一致\n rebuilt: %s\n   sent: %s", rebuilt, got.req.Header.Get("Authorization"))
 	}
 }
 

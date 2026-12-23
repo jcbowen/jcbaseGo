@@ -3,10 +3,10 @@ package sms
 // Config 短信组件配置。使用方把它嵌入自己的配置结构体，JSON、YAML、INI 三种配置文件都可以使用
 type Config struct {
 	DefaultChain string           `json:"default_chain" yaml:"default_chain" ini:"default_chain" default:"default"` // 默认发送链的名称；允许为空，为空时用 default
-	Chains       []Chain          `json:"chains" yaml:"chains" ini:"chains"`                                         // 发送链；允许为空，为空时发送报"未配置发送链"
-	Providers    []ProviderConfig `json:"providers" yaml:"providers" ini:"providers"`                                // 运营商账号；允许为空
-	Templates    []TemplateConfig `json:"templates" yaml:"templates" ini:"templates"`                                // 模板映射；允许为空
-	Failover     FailoverConfig   `json:"failover" yaml:"failover" ini:"failover"`                                   // 故障转移参数
+	Chains       []Chain          `json:"chains" yaml:"chains" ini:"chains"`                                        // 发送链；允许为空，为空时发送报"未配置发送链"
+	Providers    []ProviderConfig `json:"providers" yaml:"providers" ini:"providers"`                               // 运营商账号；允许为空
+	Templates    []TemplateConfig `json:"templates" yaml:"templates" ini:"templates"`                               // 模板映射；允许为空
+	Failover     FailoverConfig   `json:"failover" yaml:"failover" ini:"failover"`                                  // 故障转移参数
 }
 
 // Chain 发送链：按顺序尝试的运营商账号
@@ -17,13 +17,14 @@ type Chain struct {
 
 // ProviderConfig 运营商账号
 type ProviderConfig struct {
-	Name            string `json:"name" yaml:"name" ini:"name"`                                         // 账号名称，发送链和模板通过它引用；必填
-	Driver          string `json:"driver" yaml:"driver" ini:"driver"`                                   // aliyun 或 tencent；必填
-	AccessKeyId     string `json:"access_key_id" yaml:"access_key_id" ini:"access_key_id"`              // 阿里云 AccessKey ID；使用阿里云时必填，否则允许为空
-	AccessKeySecret string `json:"access_key_secret" yaml:"access_key_secret" ini:"access_key_secret"`  // 阿里云 AccessKey Secret；使用阿里云时必填，否则允许为空
-	SecretId        string `json:"secret_id" yaml:"secret_id" ini:"secret_id"`                          // 腾讯云 SecretId；使用腾讯云时必填，否则允许为空
-	SecretKey       string `json:"secret_key" yaml:"secret_key" ini:"secret_key"`                       // 腾讯云 SecretKey；使用腾讯云时必填，否则允许为空
-	Region          string `json:"region" yaml:"region" ini:"region" default:"ap-guangzhou"`            // 腾讯云地域；允许为空，为空时用默认值
+	Name            string `json:"name" yaml:"name" ini:"name"`                                        // 账号名称，发送链和模板通过它引用；必填
+	Driver          string `json:"driver" yaml:"driver" ini:"driver"`                                  // aliyun 或 tencent；必填
+	AccessKeyId     string `json:"access_key_id" yaml:"access_key_id" ini:"access_key_id"`             // 阿里云 AccessKey ID；使用阿里云时必填，否则允许为空
+	AccessKeySecret string `json:"access_key_secret" yaml:"access_key_secret" ini:"access_key_secret"` // 阿里云 AccessKey Secret；使用阿里云时必填，否则允许为空
+	SecretId        string `json:"secret_id" yaml:"secret_id" ini:"secret_id"`                         // 腾讯云 SecretId；使用腾讯云时必填，否则允许为空
+	SecretKey       string `json:"secret_key" yaml:"secret_key" ini:"secret_key"`                      // 腾讯云 SecretKey；使用腾讯云时必填，否则允许为空
+	SdkAppId        string `json:"sdk_app_id" yaml:"sdk_app_id" ini:"sdk_app_id"`                      // 腾讯云短信应用 SdkAppId；使用腾讯云时必填，否则允许为空
+	Region          string `json:"region" yaml:"region" ini:"region" default:"ap-guangzhou"`           // 腾讯云地域；允许为空，为空时用默认值
 }
 
 // TemplateConfig 模板映射：一个模板别名在一个运营商驱动下的签名与模板

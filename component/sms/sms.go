@@ -90,10 +90,10 @@ func buildDriver(p ProviderConfig) (Driver, error) {
 		}
 		return &AliyunDriver{AccessKeyId: p.AccessKeyId, AccessKeySecret: p.AccessKeySecret}, nil
 	case "tencent":
-		if p.SecretId == "" || p.SecretKey == "" {
-			return nil, errors.New("腾讯云账号缺少 secret_id / secret_key")
+		if p.SecretId == "" || p.SecretKey == "" || p.SdkAppId == "" {
+			return nil, errors.New("腾讯云账号缺少 secret_id / secret_key / sdk_app_id")
 		}
-		return &TencentDriver{SecretId: p.SecretId, SecretKey: p.SecretKey, Region: p.Region}, nil
+		return &TencentDriver{SecretId: p.SecretId, SecretKey: p.SecretKey, SdkAppId: p.SdkAppId, Region: p.Region}, nil
 	default:
 		return nil, fmt.Errorf("不支持的短信驱动: %s", p.Driver)
 	}

@@ -21,19 +21,20 @@ const tencentEndpoint = "https://sms.tencentcloudapi.com/"
 
 // tencentParamErrorCodePrefixes 腾讯云侧参数类错误码前缀：重试或换账号也不会成功，立即失败
 var tencentParamErrorCodePrefixes = []string{
-	"InvalidParameter",    // 参数不合法（如模板、签名、手机号格式）
+	"InvalidParameter", // 参数不合法（如模板、签名、手机号格式）
 	"InvalidParameterValue",
-	"MissingParameter",    // 缺少参数
+	"MissingParameter",      // 缺少参数
 	"UnauthorizedOperation", // 未开通或未授权该服务
 }
 
 // TencentDriver 腾讯云短信驱动：直接调用运营商接口并自行实现 TC3-HMAC-SHA256 签名
 type TencentDriver struct {
-	SecretId  string         // 腾讯云 SecretId
-	SecretKey string         // 腾讯云 SecretKey
-	Region    string         // 地域，如 ap-guangzhou
-	Client    *http.Client   // HTTP 客户端；为空时使用默认客户端
-	Endpoint  string         // API 入口；为空时用 tencentEndpoint，测试可注入
+	SecretId  string           // 腾讯云 SecretId
+	SecretKey string           // 腾讯云 SecretKey
+	SdkAppId  string           // 短信应用 SdkAppId（控制台添加应用后生成），SendSms 官方必填参数
+	Region    string           // 地域，如 ap-guangzhou
+	Client    *http.Client     // HTTP 客户端；为空时使用默认客户端
+	Endpoint  string           // API 入口；为空时用 tencentEndpoint，测试可注入
 	Now       func() time.Time // 时间源；为空时用 time.Now，测试可注入
 }
 
@@ -71,12 +72,14 @@ func (d *TencentDriver) Send(ctx context.Context, req Request) (*Result, error) 
 	// 约定业务侧用 "0"、"1"、"2"… 作为键，保证顺序与模板变量顺序一致
 	templateParams := templateParamValues(req.TemplateParams)
 
+	// 参数名以官方 2021-01-11 版本为准：SmsSdkAppId 必填、模板键名为 TemplateId（旧版 TemplateID 已废弃）
 	payload := map[string]interface{}{
-		"PhoneNumberSet":     []string{phone},
-		"TemplateID":         req.TemplateCode,
-		"TemplateParamSet":   templateParams,
-		"SignName":           req.SignName,
-		"SessionContext":     "",
+		"PhoneNumberSet":   []string{phone},
+		"SmsSdkAppId":      d.SdkAppId,
+		"TemplateId":       req.TemplateCode,
+		"TemplateParamSet": templateParams,
+		"SignName":         req.SignName,
+		"SessionContext":   "",
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -90,25 +93,26 @@ func (d *TencentDriver) Send(ctx context.Context, req Request) (*Result, error) 
 	ts := now().Unix()
 	region := d.Region
 
+	// endpoint 与签名 host 从同一来源推导：自定义 Endpoint 时签名与实际请求目标保持一致
+	endpoint := d.Endpoint
+	if endpoint == "" {
+		endpoint = tencentEndpoint
+	}
 	headers := map[string]string{
 		"content-type": "application/json; charset=utf-8",
-		"host":         strings.TrimPrefix(strings.TrimPrefix(tencentEndpoint, "https://"), "http://"),
+		"host":         endpointHost(endpoint),
 		"x-tc-action":  "sendsms",
 	}
 	authorization := d.sign("POST", headers, body, ts, region)
 
-	fullURL := d.Endpoint
-	if fullURL == "" {
-		fullURL = tencentEndpoint
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	for k, v := range headers {
 		httpReq.Header.Set(k, v)
 	}
-	// host 头由 http 包按 URL 自动携带，显式设置一次保证与签名一致
+	// 显式设置 host 保证与签名一致；值已由 endpointHost 规范化，不含斜杠等非法字符
 	httpReq.Host = headers["host"]
 	httpReq.Header.Set("X-TC-Action", "SendSms")
 	httpReq.Header.Set("X-TC-Version", "2021-01-11")
@@ -140,10 +144,10 @@ func (d *TencentDriver) Send(ctx context.Context, req Request) (*Result, error) 
 				Message string `json:"Message"`
 			} `json:"Error"`
 			SendStatusSet []struct {
-				SerialNo  string `json:"SerialNo"`
-				Phone     string `json:"PhoneNumber"`
-				Code      string `json:"Code"`
-				Message   string `json:"Message"`
+				SerialNo string `json:"SerialNo"`
+				Phone    string `json:"PhoneNumber"`
+				Code     string `json:"Code"`
+				Message  string `json:"Message"`
 			} `json:"SendStatusSet"`
 			RequestId string `json:"RequestId"`
 		} `json:"Response"`
