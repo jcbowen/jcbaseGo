@@ -23,8 +23,8 @@ var scriptFS embed.FS
 // （code/message/data）。验证码管理器由调用方创建并与登录接口共享，
 // 保证一次性票据全局有效
 type Handlers struct {
-	manager     *Manager // 与登录接口共享的验证码管理器
-	debugAnswer bool     // 是否在取图响应中附带正确偏移量（仅供联调测试，release 环境严禁开启）
+	manager     *Manager                  // 与登录接口共享的验证码管理器
+	debugAnswer bool                      // 是否在取图响应中附带正确偏移量（仅供联调测试，release 环境严禁开启）
 	bindKeyFunc func(*gin.Context) string // 绑定键提取函数；为 nil 时使用客户端 IP
 }
 
@@ -126,15 +126,24 @@ type captchaVerifyRequest struct {
 	Trajectory []TrajectoryPoint `json:"trajectory"`                    // 拖拽轨迹采样点，用于服务端行为校验
 }
 
-// bindKey 返回本次请求的绑定键：优先使用 WithBindKeyFunc 设置的提取函数，
-// 函数未设置或返回空串时使用客户端 IP
+// BindKey 返回本次请求的绑定键：优先使用 WithBindKeyFunc 设置的提取函数，
+// 函数未设置或返回空串时使用客户端 IP。
+// 票据消费方（如登录接口）必须调用本方法获取键后传给 Manager.ConsumeTicket，
+// 与取图/校验接口共用同一提取与回落逻辑，否则票据无法消费
 //
 // 参数：
 //   - c: gin 上下文
 //
 // 返回值：
 //   - string: 绑定键
-func (h *Handlers) bindKey(c *gin.Context) string {
+//
+// 使用示例：
+//
+//	if !mgr.ConsumeTicket(h.BindKey(c), req.CaptchaTicket) {
+//	    middleware.Error(c, errcode.BadRequest, "请先完成拼图验证")
+//	    return
+//	}
+func (h *Handlers) BindKey(c *gin.Context) string {
 	if h.bindKeyFunc != nil {
 		if key := strings.TrimSpace(h.bindKeyFunc(c)); key != "" {
 			return key
@@ -149,7 +158,7 @@ func (h *Handlers) bindKey(c *gin.Context) string {
 // 参数：
 //   - c: gin 上下文
 func (h *Handlers) Get(c *gin.Context) {
-	ch, err := h.manager.Generate(h.bindKey(c))
+	ch, err := h.manager.Generate(h.BindKey(c))
 	if err != nil {
 		middleware.Error(c, rateLimitCode(err), err.Error())
 		return
@@ -183,7 +192,7 @@ func (h *Handlers) Verify(c *gin.Context) {
 		return
 	}
 
-	ticket, err := h.manager.Verify(h.bindKey(c), req.CaptchaID, int(math.Round(req.MoveX)), req.Trajectory)
+	ticket, err := h.manager.Verify(h.BindKey(c), req.CaptchaID, int(math.Round(req.MoveX)), req.Trajectory)
 	if err != nil {
 		middleware.Error(c, rateLimitCode(err), err.Error())
 		return

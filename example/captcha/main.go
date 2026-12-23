@@ -25,7 +25,9 @@ func main() {
 	defer mgr.Close()
 
 	// 注册验证码路由：GET /auth/captcha、POST /auth/captcha/verify、GET /auth/captcha.js
-	captcha.NewHandlers(mgr).RegisterRoutes(r.Group("/auth"))
+	// 处理器实例需与登录接口共享，消费票据用 h.BindKey(c) 取绑定键
+	h := captcha.NewHandlers(mgr)
+	h.RegisterRoutes(r.Group("/auth"))
 
 	// loginRequest 登录请求参数
 	type loginRequest struct {
@@ -41,7 +43,7 @@ func main() {
 			middleware.Error(c, errcode.BadRequest, "参数错误："+err.Error())
 			return
 		}
-		if !mgr.ConsumeTicket(c.ClientIP(), req.CaptchaTicket) {
+		if !mgr.ConsumeTicket(h.BindKey(c), req.CaptchaTicket) {
 			middleware.Error(c, errcode.BadRequest, captcha.ErrInvalidTicket.Error())
 			return
 		}
