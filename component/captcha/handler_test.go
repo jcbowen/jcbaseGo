@@ -178,3 +178,53 @@ func TestRateLimitCodeMapping(t *testing.T) {
 		}
 	}
 }
+
+// TestHandlersBindKeyFunc 覆盖 WithBindKeyFunc 选项：取图、校验与票据消费均使用自定义绑定键
+func TestHandlersBindKeyFunc(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	m := NewManager(WithConfig(Config{MinVerifyInterval: time.Nanosecond}))
+	t.Cleanup(m.Close)
+
+	r := gin.New()
+	h := NewHandlers(m, WithDebugAnswer(true),
+		WithBindKeyFunc(func(c *gin.Context) string { return c.GetHeader("X-Device-Id") }))
+	h.RegisterRoutes(r.Group("/auth"))
+
+	// 用同一设备标识取图并校验（返回调试答案）
+	doDevice := func(method, path, body string) (*httptest.ResponseRecorder, map[string]any) {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Device-Id", "device-001")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		_, data := decodeBody(t, w)
+		return w, data
+	}
+
+	_, data := doDevice(http.MethodGet, "/auth/captcha", "")
+	captchaID, _ := data["captcha_id"].(string)
+	answerX, ok := data["debug_move_x"].(float64)
+	if captchaID == "" || !ok {
+		t.Fatalf("取图响应异常: %v", data)
+	}
+
+	moveX := int(answerX)
+	payload, _ := json.Marshal(map[string]any{
+		"captcha_id": captchaID,
+		"move_x":     moveX,
+		"trajectory": humanTrajectory(moveX),
+	})
+	_, data = doDevice(http.MethodPost, "/auth/captcha/verify", string(payload))
+	ticket, _ := data["ticket"].(string)
+	if ticket == "" {
+		t.Fatalf("校验应返回 ticket: %v", data)
+	}
+
+	// 票据应绑定到设备标识而非 IP：设备一致可消费，IP 无法消费
+	if m.ConsumeTicket("192.0.2.1", ticket) {
+		t.Fatal("不同绑定键不应能消费票据")
+	}
+	if !m.ConsumeTicket("device-001", ticket) {
+		t.Fatal("同一设备标识应能消费票据")
+	}
+}

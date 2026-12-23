@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -24,6 +25,7 @@ var scriptFS embed.FS
 type Handlers struct {
 	manager     *Manager // 与登录接口共享的验证码管理器
 	debugAnswer bool     // 是否在取图响应中附带正确偏移量（仅供联调测试，release 环境严禁开启）
+	bindKeyFunc func(*gin.Context) string // 绑定键提取函数；为 nil 时使用客户端 IP
 }
 
 // HandlerOption 处理器配置选项函数
@@ -45,6 +47,25 @@ type HandlerOption func(*Handlers)
 //	}
 func WithDebugAnswer(enabled bool) HandlerOption {
 	return func(h *Handlers) { h.debugAnswer = enabled }
+}
+
+// WithBindKeyFunc 设置绑定键提取函数，由调用方决定限频、封禁与票据绑定的键
+// 默认绑定键为客户端 IP；移动网络下出口 IP 易变化，App 场景可传客户端设备标识（如 X-Device-Id）。
+// 函数返回空字符串时回落为客户端 IP，与不设置本选项时的行为一致，对既有调用方无影响
+//
+// 参数：
+//   - f: 从 gin 上下文提取绑定键的函数
+//
+// 返回值：
+//   - HandlerOption: 选项函数
+//
+// 使用示例：
+//
+//	h := captcha.NewHandlers(mgr, captcha.WithBindKeyFunc(func(c *gin.Context) string {
+//	    return c.GetHeader("X-Device-Id")
+//	}))
+func WithBindKeyFunc(f func(*gin.Context) string) HandlerOption {
+	return func(h *Handlers) { h.bindKeyFunc = f }
 }
 
 // NewHandlers 创建验证码路由处理器
@@ -105,13 +126,30 @@ type captchaVerifyRequest struct {
 	Trajectory []TrajectoryPoint `json:"trajectory"`                    // 拖拽轨迹采样点，用于服务端行为校验
 }
 
+// bindKey 返回本次请求的绑定键：优先使用 WithBindKeyFunc 设置的提取函数，
+// 函数未设置或返回空串时使用客户端 IP
+//
+// 参数：
+//   - c: gin 上下文
+//
+// 返回值：
+//   - string: 绑定键
+func (h *Handlers) bindKey(c *gin.Context) string {
+	if h.bindKeyFunc != nil {
+		if key := strings.TrimSpace(h.bindKeyFunc(c)); key != "" {
+			return key
+		}
+	}
+	return c.ClientIP()
+}
+
 // Get 获取拼图验证码挑战
 // 返回底图、拼图块图片（data URI）与拼图块垂直位置；调试模式下附带正确偏移量供联调测试
 //
 // 参数：
 //   - c: gin 上下文
 func (h *Handlers) Get(c *gin.Context) {
-	ch, err := h.manager.Generate(c.ClientIP())
+	ch, err := h.manager.Generate(h.bindKey(c))
 	if err != nil {
 		middleware.Error(c, rateLimitCode(err), err.Error())
 		return
@@ -134,7 +172,7 @@ func (h *Handlers) Get(c *gin.Context) {
 }
 
 // Verify 校验拼图拖拽位置
-// 校验通过签发绑定 IP 的一次性登录票据；无论成败该验证码立即作废，失败需重新取图
+// 校验通过签发与绑定键（默认客户端 IP）绑定的一次性登录票据；无论成败该验证码立即作废，失败需重新取图
 //
 // 参数：
 //   - c: gin 上下文
@@ -145,7 +183,7 @@ func (h *Handlers) Verify(c *gin.Context) {
 		return
 	}
 
-	ticket, err := h.manager.Verify(c.ClientIP(), req.CaptchaID, int(math.Round(req.MoveX)), req.Trajectory)
+	ticket, err := h.manager.Verify(h.bindKey(c), req.CaptchaID, int(math.Round(req.MoveX)), req.Trajectory)
 	if err != nil {
 		middleware.Error(c, rateLimitCode(err), err.Error())
 		return
