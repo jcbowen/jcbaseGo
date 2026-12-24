@@ -74,6 +74,9 @@ func TestGenerateAndVerifyFlow(t *testing.T) {
 	if ch.Width != bgWidth || ch.Height != bgHeight {
 		t.Fatalf("底图尺寸不符: %dx%d", ch.Width, ch.Height)
 	}
+	if ch.PuzzleWidth != puzzleWidth || ch.PuzzleHeight != pieceSize {
+		t.Fatalf("拼图块画布尺寸不符: %dx%d，应为 %dx%d", ch.PuzzleWidth, ch.PuzzleHeight, puzzleWidth, pieceSize)
+	}
 	if ch.AnswerX <= 0 || ch.PuzzleTop < 0 {
 		t.Fatalf("答案坐标异常: answerX=%d puzzleTop=%d", ch.AnswerX, ch.PuzzleTop)
 	}

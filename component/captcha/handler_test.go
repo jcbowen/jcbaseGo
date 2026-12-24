@@ -95,6 +95,12 @@ func TestHandlersGetAndVerifyFlow(t *testing.T) {
 	if bg, _ := data["background_image"].(string); !strings.HasPrefix(bg, "data:image/png;base64,") {
 		t.Fatal("底图应为 data URI 格式")
 	}
+	if pw, _ := data["puzzle_width"].(float64); int(pw) != puzzleWidth {
+		t.Fatalf("取图响应 puzzle_width 应为 %d，得到 %v", puzzleWidth, data["puzzle_width"])
+	}
+	if ph, _ := data["puzzle_height"].(float64); int(ph) != pieceSize {
+		t.Fatalf("取图响应 puzzle_height 应为 %d，得到 %v", pieceSize, data["puzzle_height"])
+	}
 
 	// 校验：使用调试答案 + 拟人轨迹
 	moveX := int(answerX)

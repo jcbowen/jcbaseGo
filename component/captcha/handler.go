@@ -114,6 +114,8 @@ type captchaGetResponse struct {
 	BackgroundImage string `json:"background_image"`       // 底图 data URI
 	PuzzleImage     string `json:"puzzle_image"`           // 拼图块 data URI（透明背景）
 	PuzzleTop       int    `json:"puzzle_top"`             // 拼图块垂直位置
+	PuzzleWidth     int    `json:"puzzle_width"`           // 拼图块画布宽度（含凸起/凹陷，客户端按此渲染）
+	PuzzleHeight    int    `json:"puzzle_height"`          // 拼图块画布高度（客户端按此渲染）
 	Width           int    `json:"width"`                  // 底图宽度
 	Height          int    `json:"height"`                 // 底图高度
 	DebugMoveX      *int   `json:"debug_move_x,omitempty"` // 正确偏移量，仅调试模式返回
@@ -169,6 +171,8 @@ func (h *Handlers) Get(c *gin.Context) {
 		BackgroundImage: toDataURI(ch.BackgroundImage),
 		PuzzleImage:     toDataURI(ch.PuzzleImage),
 		PuzzleTop:       ch.PuzzleTop,
+		PuzzleWidth:     ch.PuzzleWidth,
+		PuzzleHeight:    ch.PuzzleHeight,
 		Width:           ch.Width,
 		Height:          ch.Height,
 	}

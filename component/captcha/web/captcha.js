@@ -261,9 +261,9 @@
         bgImg.src = data.background_image;
         puzzleImg.src = data.puzzle_image;
         puzzleImg.style.top = (data.puzzle_top || 0) + 'px';
-        // 拼图块宽度含左右凸起，加载后按自然宽度读取，保证 maxDrag 计算准确
-        var natural = puzzleImg.naturalWidth;
-        puzzleWidth = natural > 0 ? natural : 62;
+        // 拼图块宽度优先取响应下发的 puzzle_width（同步精确，常量调整无需等图片解码）；
+        // 旧响应缺该字段时回读自然宽度，仍不可用则退回内置兜底值
+        puzzleWidth = data.puzzle_width || (puzzleImg.naturalWidth > 0 ? puzzleImg.naturalWidth : 62);
         setStatus('idle');
       }).catch(function (err) {
         setStatus('error');
@@ -372,7 +372,8 @@
       };
     }
 
-    // onPuzzleLoaded 拼图块图片加载完成后回读自然宽度（修复首次取图 maxDrag 偏差）
+    // onPuzzleLoaded 拼图块图片加载完成后回读自然宽度（仅作兜底：
+    // 正常情况下 reload 已从响应 puzzle_width 同步取到精确值）
     function onPuzzleLoaded() {
       if (puzzleImg.naturalWidth > 0) puzzleWidth = puzzleImg.naturalWidth;
     }

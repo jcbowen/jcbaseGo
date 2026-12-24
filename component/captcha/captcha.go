@@ -92,6 +92,8 @@ type Challenge struct {
 	AnswerX         int    // 正确拖拽偏移量，仅供服务端测试/调试使用
 	Width           int    // 底图宽度
 	Height          int    // 底图高度
+	PuzzleWidth     int    // 拼图块画布宽度（含凸起/凹陷；随响应下发，客户端按此渲染免于硬编码）
+	PuzzleHeight    int    // 拼图块画布高度（随响应下发，客户端按此渲染免于硬编码）
 }
 
 // Config 验证码策略配置
@@ -315,6 +317,8 @@ func (m *Manager) Generate(ip string) (*Challenge, error) {
 		AnswerX:         entry.AnswerX,
 		Width:           bgWidth,
 		Height:          bgHeight,
+		PuzzleWidth:     puzzleWidth,
+		PuzzleHeight:    pieceSize,
 	}, nil
 }
 
