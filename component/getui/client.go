@@ -135,7 +135,7 @@ func tokenCacheTTL(expireTime string) time.Duration {
 	if err != nil || ms <= 0 {
 		return tokenCacheExpire
 	}
-	remaining := time.UnixMilli(ms).Sub(time.Now())
+	remaining := time.Until(time.UnixMilli(ms))
 	if remaining <= 0 {
 		return 0 // 已过期或时钟偏差：本次直接使用，不缓存，下次请求重新鉴权
 	}

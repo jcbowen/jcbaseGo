@@ -12,9 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jcbowen/jcbaseGo/component/helper"
 	"gopkg.in/ini.v1"
 	"gopkg.in/yaml.v3"
+
+	"github.com/jcbowen/jcbaseGo/component/helper"
 )
 
 // fakeDriver 测试用假驱动：按预设返回成功或失败
