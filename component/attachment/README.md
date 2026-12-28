@@ -654,7 +654,8 @@ Signature = hex(HMAC-SHA1(SignKey, StringToSign))。
 - `Content-Type` 以表单域显式下发（COS 表单上传不使用客户端自动携带的 MIME）；
 - OSS/COS 的 policy conditions 除锁定 bucket（桶名可识别时）与 key 外，将 Content-Type
   （OSS 为 `x-oss-content-type`）及自定义元数据与表单域成对声明，确保签名覆盖这些字段；
-  COS 仅配置自定义域名且未填写 `Bucket` 时无法可靠推断桶名，此时不下发 bucket 条件。
+  COS 仅配置自定义域名且未填写 `Bucket` 时无法可靠推断桶名，此时不下发 bucket 条件；
+  如需锁定，在 `COSStruct` 中显式填写 `Bucket` 即可（与 CNAME `Url` 不冲突）。
 
 #### 七牛云客户端直传（form-token 模式）
 
@@ -1134,6 +1135,11 @@ go test -tags=integration ./component/attachment/remote/ -run TestIntegration -v
 8. 清理：测试对象全部删除，不残留（含失败路径的 `t.Cleanup`）。
 
 建议凭证使用独立的测试 Bucket（或独立前缀），并授予最小权限。
+
+首次使用 OSS form-token（`PresignOptions.ContentType` 非空）联调时，需额外验证 policy 中的
+`x-oss-content-type` 条件键：正常 POST 应返回 200 且对象 MIME 正确，篡改该表单域应被服务端拒绝。
+该键按官方「表单域对应条件」通用规则推断可用，但官方条件字段表未逐项列举，故以真实服务端结果为准；
+若返回 403，可改用官方列举的 `content-type` 条件或仅下发表单域。
 
 ### 已移除的真实测试服依赖
 
