@@ -369,7 +369,8 @@ func (c *OSSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 // 协议说明（阿里云「服务端签名后直传」）：客户端以 multipart/form-data 将
 // FormFields 与文件字段 file 一并 POST 至 bucket 域名，OSS 校验 policy 的
 // Signature（HMAC-SHA1）后落对象。与 put-url 模式安全边界对等——policy 的
-// conditions 精确锁定 bucket 与 key，拿到凭证的客户端只能上传到签发时的对象路径。
+// conditions 精确锁定 bucket 与 key，并将 Content-Type 与自定义元数据成对声明，
+// 拿到凭证的客户端只能上传到签发时的对象路径且无法篡改这些字段。
 //
 // 表单字段构成：
 //   - key: 目标对象键（conditions 中精确匹配）
@@ -378,10 +379,12 @@ func (c *OSSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 //   - success_action_status: 200（成功时返回空文档与 200，避免客户端解析 XML）
 //   - x-oss-content-type: opts.ContentType 非空时下发，优先级高于文件表单域自带的
 //     Content-Type，规避客户端（浏览器/uni.uploadFile）自动补的类型不一致问题
+//     （同步声明进 policy conditions）
 //   - x-oss-meta-xxx: 自定义元数据（同时在 policy conditions 中声明）
 //
-// 与 put-url 的取舍：本模式不签 Content-Length 范围限制（content-length-range），
-// 超限文件由调用方在 presign 请求参数校验阶段拦截；如需服务端硬校验可在此追加。
+// 与 put-url 的取舍：显式设置 opts.MaxBytes 时通过 policy conditions 注入
+// content-length-range 条件，由 OSS 服务端硬校验上传体积；未设置时不限制单次
+// 上传大小，put-url 模式则无法下发该约束（MaxBytes 仅在 form-token 分支生效）。
 //
 // 参数：
 //   - remotePath string: 对象在存储桶中的路径（Key）
@@ -420,11 +423,15 @@ func (c *OSSClient) buildFormTokenPlan(remotePath string, opts *PresignOptions, 
 
 	if opts.ContentType != "" {
 		fields["x-oss-content-type"] = opts.ContentType
+		// 与表单域成对声明进 policy，确保 V1 签名锁定 Content-Type 防篡改
+		conditions = append(conditions, map[string]string{"x-oss-content-type": opts.ContentType})
 	}
 
-	// 自定义元数据：表单域与 policy conditions 必须成对出现，缺声明会导致 403；
-	// 后缀字符限制与 COS 官方一致（仅减号/数字/小写字母，大写转小写），
-	// 非法键在生成计划时直接报错而非静默跳过，避免调用方误以为元数据已生效
+	// 自定义元数据：表单域与 policy conditions 成对声明，使签名覆盖元数据；
+	// OSS V1 对 policy 未涉及的额外表单域不校验（不会直接 403），但会失去签名
+	// 保护而被客户端篡改。后缀字符限制与 COS 官方一致（仅减号/数字/小写字母，
+	// 大写转小写），非法键在生成计划时直接报错而非静默跳过，避免调用方误以为
+	// 元数据已生效
 	for key, value := range opts.Metadata {
 		metaKey, err := validateMetaSuffix("x-oss-meta-", key)
 		if err != nil {

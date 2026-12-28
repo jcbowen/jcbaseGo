@@ -378,22 +378,23 @@ func TestOSSGetUploadPlan_FormToken(t *testing.T) {
 	if policy.Expiration == "" {
 		t.Errorf("policy expiration is empty")
 	}
-	// conditions 必须同时含 bucket 与 key 的精确匹配
-	var hasBucket, hasKey bool
+	// conditions 必须锁定 bucket、key 与 x-oss-content-type
+	condMap := map[string]any{}
 	for _, cond := range policy.Conditions {
-		m, ok := cond.(map[string]any)
-		if !ok {
-			continue
-		}
-		if m["bucket"] == "test-bucket" {
-			hasBucket = true
-		}
-		if m["key"] == "images/test.jpg" {
-			hasKey = true
+		if m, ok := cond.(map[string]any); ok {
+			for k, v := range m {
+				condMap[k] = v
+			}
 		}
 	}
-	if !hasBucket || !hasKey {
-		t.Errorf("policy conditions missing bucket/key lock: %s", policyDoc)
+	for k, want := range map[string]string{
+		"bucket":             "test-bucket",
+		"key":                "images/test.jpg",
+		"x-oss-content-type": "image/jpeg",
+	} {
+		if condMap[k] != want {
+			t.Errorf("policy conditions lock %q = %v, want %q: %s", k, condMap[k], want, policyDoc)
+		}
 	}
 
 	mac := hmac.New(sha1.New, []byte("test-access-key-secret"))
@@ -627,8 +628,17 @@ func TestCOSGetUploadPlan_FormToken(t *testing.T) {
 	if err := json.Unmarshal(policyDoc, &policy); err != nil {
 		t.Fatalf("policy is not valid json: %v", err)
 	}
-	// conditions 必须锁定 key，且官方必含 q-sign-algorithm/q-ak/q-sign-time 三个精确匹配
-	locks := map[string]string{"key": "images/test.jpg", "q-sign-algorithm": "sha1", "q-ak": "test-secret-id", "q-sign-time": fields["q-key-time"], "x-cos-meta-uuid": "u1"}
+	// conditions 必须锁定 bucket 与 key，且官方必含 q-sign-algorithm/q-ak/q-sign-time
+	// 三个精确匹配，Content-Type 与元数据须与表单域成对声明
+	locks := map[string]string{
+		"bucket":           "test-bucket",
+		"key":              "images/test.jpg",
+		"q-sign-algorithm": "sha1",
+		"q-ak":             "test-secret-id",
+		"q-sign-time":      fields["q-key-time"],
+		"Content-Type":     "image/jpeg",
+		"x-cos-meta-uuid":  "u1",
+	}
 	found := map[string]bool{}
 	for _, cond := range policy.Conditions {
 		m, ok := cond.(map[string]any)
@@ -900,4 +910,67 @@ func TestGetUploadPlan_MaxBytes(t *testing.T) {
 			t.Errorf("X-Upload-Max-Bytes = %q, want empty", got)
 		}
 	})
+}
+
+// TestCOSFormTokenBucketLock 验证 COS form-token 的 bucket 条件在显式配置、
+// 标准域名推断与自定义域名三种场景下的行为，避免误锁导致 PostObject 403。
+//
+// 参数：无
+// 返回值：无
+// 异常：无
+// 使用示例：go test ./component/attachment/remote -run TestCOSFormTokenBucketLock
+func TestCOSFormTokenBucketLock(t *testing.T) {
+	// cosBucketFromURL 仅识别标准 COS 桶域名，自定义域名返回空
+	for _, tc := range []struct {
+		url  string
+		want string
+	}{
+		{"https://test-bucket.cos.ap-guangzhou.myqcloud.com", "test-bucket"},
+		{"http://test-bucket.cos.ap-guangzhou.myqcloud.com:8080/", "test-bucket"},
+		{"https://cdn.example.com", ""},
+		{"https://cos.ap-guangzhou.myqcloud.com", ""},
+	} {
+		if got := cosBucketFromURL(tc.url); got != tc.want {
+			t.Errorf("cosBucketFromURL(%q) = %q, want %q", tc.url, got, tc.want)
+		}
+	}
+
+	// 显式 Bucket + 自定义域名：bucket 条件取显式配置值
+	client := mustNewClient(t, TypeCOS, COSConfig(jcbaseGo.COSStruct{
+		Url:       "https://cdn.example.com",
+		Bucket:    "test-bucket-1250000000",
+		SecretId:  "test-secret-id",
+		SecretKey: "test-secret-key",
+	}))
+	plan, err := client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg",
+		&PresignOptions{Mode: UploadModeFormToken})
+	if err != nil {
+		t.Fatalf("GetUploadPlan() error = %v", err)
+	}
+	policyDoc, err := base64.StdEncoding.DecodeString(plan.FormFields["policy"])
+	if err != nil {
+		t.Fatalf("policy is not valid base64: %v", err)
+	}
+	if !strings.Contains(string(policyDoc), `"bucket":"test-bucket-1250000000"`) {
+		t.Errorf("policy conditions missing explicit bucket lock: %s", policyDoc)
+	}
+
+	// 仅自定义域名且无 Bucket 配置：不下发 bucket 条件，避免错误桶名导致 403
+	client = mustNewClient(t, TypeCOS, COSConfig(jcbaseGo.COSStruct{
+		Url:       "https://cdn.example.com",
+		SecretId:  "test-secret-id",
+		SecretKey: "test-secret-key",
+	}))
+	plan, err = client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg",
+		&PresignOptions{Mode: UploadModeFormToken})
+	if err != nil {
+		t.Fatalf("GetUploadPlan() error = %v", err)
+	}
+	policyDoc, err = base64.StdEncoding.DecodeString(plan.FormFields["policy"])
+	if err != nil {
+		t.Fatalf("policy is not valid base64: %v", err)
+	}
+	if strings.Contains(string(policyDoc), `"bucket"`) {
+		t.Errorf("policy conditions should omit bucket for custom domain: %s", policyDoc)
+	}
 }

@@ -564,7 +564,8 @@ func (a *Attachment) GetPresignURL(ctx context.Context, remotePath string, opts 
 //   - form-token 模式：以 multipart/form-data 将 plan.FormFields 与文件字段
 //     plan.FileField 一并 POST 至 plan.URL。
 //
-// oss、cos 与 qiniu 支持该能力；其余存储类型返回包装了 remote.ErrCapabilityUnsupported 的错误。
+// oss、cos、qiniu 与 selfhost 支持该能力（selfhost 为 put-url 签名网关模式）；
+// 其余存储类型返回包装了 remote.ErrCapabilityUnsupported 的错误。
 //
 // 参数：
 //   - ctx context.Context: 上下文

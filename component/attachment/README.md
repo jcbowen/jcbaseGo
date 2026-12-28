@@ -625,10 +625,11 @@ func main() {
 ```
 
 **注意事项：**
-- 当前仅 `StorageType` 为 `oss`、`cos` 与 `qiniu` 时支持客户端直传；其余存储类型下
-  `GetUploadPlan` 返回包装了 `remote.ErrCapabilityUnsupported` 的错误。新增存储类型只需实现
-  `remote.UploadPlanner` 接口即可接入，无需修改上层方法。
-- OSS/COS 为 put-url 模式：客户端需使用 `PUT` 方法将文件内容上传至 `plan.URL`。
+- 当前 `StorageType` 为 `oss`、`cos`、`qiniu` 与 `selfhost` 时支持客户端直传；
+  其余存储类型下 `GetUploadPlan` 返回包装了 `remote.ErrCapabilityUnsupported` 的错误。
+  新增存储类型只需实现 `remote.UploadPlanner` 接口即可接入，无需修改上层方法。
+- OSS/COS 默认为 put-url 模式（客户端使用 `PUT` 将文件内容上传至 `plan.URL`），
+  显式指定 `Mode: remote.UploadModeFormToken` 时走 form-token 表单直传。
 - 如果生成时指定了 `ContentType` 或 `Metadata`，`plan.Headers` 会包含对应签名头，客户端必须原样携带，否则签名校验会失败。
 - COS 仅对 `Content-Type` 等特定请求头以及 `x-cos-` 前缀的请求头参与签名。自定义元数据建议使用 `x-cos-meta-` 前缀；若未使用，组件会自动补齐为 `x-cos-meta-{key}`。
 - COS 预签名默认签入 Host，客户端必须使用返回的域名上传，不可改写为其他域名。
@@ -650,7 +651,10 @@ Signature = hex(HMAC-SHA1(SignKey, StringToSign))。
   （大写自动转小写、不支持下划线在内的其他字符），非法键（含空后缀）在生成计划时
   返回包装 `ErrOptionUnsupported` 的错误而非静默生效/下发；
 - 使用 STS 临时密钥时，`x-cos-security-token` 表单域会自动下发；
-- `Content-Type` 以表单域显式下发（COS 表单上传不使用客户端自动携带的 MIME）。
+- `Content-Type` 以表单域显式下发（COS 表单上传不使用客户端自动携带的 MIME）；
+- OSS/COS 的 policy conditions 除锁定 bucket（桶名可识别时）与 key 外，将 Content-Type
+  （OSS 为 `x-oss-content-type`）及自定义元数据与表单域成对声明，确保签名覆盖这些字段；
+  COS 仅配置自定义域名且未填写 `Bucket` 时无法可靠推断桶名，此时不下发 bucket 条件。
 
 #### 七牛云客户端直传（form-token 模式）
 

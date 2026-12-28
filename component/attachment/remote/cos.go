@@ -67,6 +67,7 @@ type COSClient struct {
 	secretID     string // SecretId，表单域 q-ak 与 policy 必含条件的取值
 	secretKey    string // SecretKey，SignKey 推导密钥
 	sessionToken string // 临时密钥的安全令牌，非空时下发 x-cos-security-token 表单域
+	bucket       string // 桶名（用于 PostObject policy 的 bucket 锁定，空表示无法可靠确定）
 	bucketURL    string // 表单提交地址（bucket 域名根路径，POST /）
 }
 
@@ -105,13 +106,52 @@ func NewCOSClient(config COSConfig) (*COSClient, error) {
 		},
 	})
 
+	// 优先使用显式配置的桶名；仅给 Url 时从标准 COS 域名推断，
+	// 自定义/CNAME 域名无法可靠推断则留空，避免下发错误的 bucket 条件
+	bucket := config.Bucket
+	if bucket == "" {
+		bucket = cosBucketFromURL(bucketURL)
+	}
+
 	return &COSClient{
 		client:       client,
 		secretID:     config.SecretId,
 		secretKey:    config.SecretKey,
 		sessionToken: config.Token,
+		bucket:       bucket,
 		bucketURL:    strings.TrimSuffix(bucketURL, "/"),
 	}, nil
+}
+
+// cosBucketFromURL 从标准 COS 桶域名提取桶名。
+//
+// 仅识别 <bucket>.cos.<region>.myqcloud.com 形式；自定义/CNAME 域名无法从域名
+// 可靠反推桶名，此时返回空字符串，由调用方跳过 bucket policy 条件以免误锁。
+//
+// 参数：
+//   - bucketURL string: 存储桶访问地址（可含协议与端口）
+//
+// 返回值：
+//   - string: 桶名；非标准域名或解析失败时返回空字符串
+//
+// 异常：
+//   - 无panic，url.Parse 失败时返回空字符串
+//
+// 使用示例：
+//
+//	cosBucketFromURL("https://test-bucket.cos.ap-guangzhou.myqcloud.com") // "test-bucket"
+//	cosBucketFromURL("https://cdn.example.com")                           // ""
+func cosBucketFromURL(bucketURL string) string {
+	u, err := url.Parse(bucketURL)
+	if err != nil {
+		return ""
+	}
+	host := u.Hostname()
+	idx := strings.Index(host, ".cos.")
+	if idx <= 0 || !strings.HasSuffix(host, ".myqcloud.com") {
+		return ""
+	}
+	return host[:idx]
 }
 
 // Upload 实现了Client接口的Upload方法。
@@ -344,9 +384,10 @@ func (c *COSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 //  3. StringToSign = hex(SHA1(policy JSON 明文))（policy 的 Base64 串仅用于表单域提交）
 //  4. Signature    = hex(HMAC-SHA1(SignKey（字符串密钥）, StringToSign 为消息))
 //
-// policy conditions 除锁定 key 外，官方要求必含 q-sign-algorithm、q-ak、q-sign-time
-// 三个精确匹配条件（缺声明会导致签名校验失败）；x-cos-meta-* 自定义元数据同样
-// 需要表单域与 policy conditions 成对出现。
+// policy conditions 除锁定 key 外，桶名可识别时还会锁定 bucket（避免签名表单被
+// 提交到同账号其他有写权限的桶），且官方必含 q-sign-algorithm、q-ak、q-sign-time
+// 三个精确匹配条件（缺声明会导致签名校验失败）；Content-Type 与 x-cos-meta-*
+// 自定义元数据同样需要表单域与 policy conditions 成对出现，确保签名覆盖这些字段。
 //
 // 表单域顺序契约：签名表单字段需在 file 之前、file 必须为整个表单最后一个域。
 //
@@ -380,12 +421,17 @@ func (c *COSClient) buildFormTokenPlan(remotePath string, opts *PresignOptions, 
 		metas[metaKey] = value
 	}
 
-	conditions := []any{
+	conditions := make([]any, 0, 7)
+	if c.bucket != "" {
+		// 锁定目标桶：避免同一签名表单被提交到同账号其他有写权限的桶
+		conditions = append(conditions, map[string]string{"bucket": c.bucket})
+	}
+	conditions = append(conditions,
 		map[string]string{"key": remotePath},
 		map[string]string{"q-sign-algorithm": "sha1"},
 		map[string]string{"q-ak": c.secretID},
 		map[string]string{"q-sign-time": keyTime},
-	}
+	)
 
 	// 可选大小上限：显式设置 MaxBytes 时注入官方 content-length-range 条件
 	// （下限 0 表示仅约束上限，不禁止空文件）；语义见 PresignOptions.MaxBytes 注释
@@ -393,6 +439,11 @@ func (c *COSClient) buildFormTokenPlan(remotePath string, opts *PresignOptions, 
 		conditions = append(conditions, []any{"content-length-range", int64(0), opts.MaxBytes})
 	}
 
+	// 表单域与 policy conditions 成对声明：COS 签名仅绑定 policy，
+	// 未声明的 Content-Type 与元数据可被客户端篡改
+	if opts.ContentType != "" {
+		conditions = append(conditions, map[string]string{"Content-Type": opts.ContentType})
+	}
 	for metaKey, value := range metas {
 		conditions = append(conditions, map[string]string{metaKey: value})
 	}
