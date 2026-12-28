@@ -324,6 +324,8 @@ func (c *SelfHostClient) buildURL(remotePath string, p sign.Payload) (string, er
 // GetUploadPlan 生成自描述直传计划（仅 put-url 模式）。
 // 返回 Headers 中的 X-Upload-Max-Bytes 供前端在上传前拦截超大文件，
 // 同时该上限已签进 token，网关侧会二次强制，防止绕过前端校验。
+// 显式设置 opts.MaxBytes 时，生效上限收紧为调用方值与网关配置上限中的较小值，
+// X-Upload-Max-Bytes 同步反映生效值（语义见 PresignOptions.MaxBytes 注释）。
 // selfhost 的直传协议是自有签名网关（PUT + 已签名 token），没有表单上传协议，
 // 显式请求 UploadModeFormToken 或其他未知模式返回包装 ErrOptionUnsupported 的错误，
 // 不做静默降级。
@@ -362,8 +364,15 @@ func (c *SelfHostClient) GetUploadPlan(ctx context.Context, remotePath string, o
 	}
 
 	expiresAt := c.signExpiry(opts)
+	// 每次请求的大小上限：调用方 MaxBytes 仅能收紧（取与网关配置上限的较小值，不能放宽），
+	// 生效值签进 token 由网关侧二次强制，防止绕过前端校验
+	maxBytes := c.config.MaxUploadSize
+	if opts != nil && opts.MaxBytes > 0 && (maxBytes <= 0 || opts.MaxBytes < maxBytes) {
+		maxBytes = opts.MaxBytes
+	}
+
 	u, err := c.buildURL(remotePath, sign.Payload{
-		Op: "upload", Key: remotePath, Expires: expiresAt.Unix(), MaxBytes: c.config.MaxUploadSize,
+		Op: "upload", Key: remotePath, Expires: expiresAt.Unix(), MaxBytes: maxBytes,
 	})
 	if err != nil {
 		return nil, err
@@ -373,8 +382,8 @@ func (c *SelfHostClient) GetUploadPlan(ctx context.Context, remotePath string, o
 		Headers:   map[string]string{},
 		ExpiresAt: expiresAt,
 	}
-	if c.config.MaxUploadSize > 0 {
-		plan.Headers["X-Upload-Max-Bytes"] = strconv.FormatInt(c.config.MaxUploadSize, 10)
+	if maxBytes > 0 {
+		plan.Headers["X-Upload-Max-Bytes"] = strconv.FormatInt(maxBytes, 10)
 	}
 	return plan, nil
 }

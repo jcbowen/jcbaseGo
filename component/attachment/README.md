@@ -404,13 +404,23 @@ func main() {
 ### 客户端直传（UploadPlan，推荐）
 
 当需要由客户端直传文件到对象存储时，调用 `GetUploadPlan` 生成自描述上传计划，前端按
-`plan.Mode` 分流执行，无需感知具体存储类型。目前 `oss`、`cos` 与 `qiniu` 支持该能力。
+`plan.Mode` 分流执行，无需感知具体存储类型。目前 `oss`、`cos`、`qiniu` 与 `selfhost`
+均支持该能力（selfhost 为 put-url 签名网关模式）。
 
 显式 Mode 语义（`PresignOptions.Mode`）：
 - 空值或 `put-url`：保持各存储默认行为（OSS/COS/selfhost 为 put-url，七牛为 form-token），旧调用方零改动；
 - `form-token`：OSS/COS 走 PostObject 表单签名分支（服务端签名后直传），七牛为其唯一实现；
 - 显式传入存储类型不支持的模式（如 selfhost 请求 form-token、未知模式值）返回包装
   `remote.ErrOptionUnsupported` 的错误，**不做静默降级**。
+
+上传大小上限（`PresignOptions.MaxBytes`，可选，单位字节）：
+- 零值或负数不限制，保持既有默认行为（沿用各客户端已配置的体积上限）；
+- OSS/COS（form-token）：policy conditions 注入官方 `content-length-range` 条件，与客户端配置上限
+  同时生效（服务端按更严者拒绝）；**put-url 模式无法通过预签名约束请求体大小，该字段被忽略**，
+  需强约束时改用 form-token 模式；
+- 七牛云：`PutPolicy.FsizeLimit` 收紧为调用方值与客户端配置上限中的较小值（仅收紧、不放宽）；
+- selfhost：签进 token 的 `MaxBytes` 收紧为与网关 `MaxUploadSize` 配置中的较小值，
+  `X-Upload-Max-Bytes` 响应头同步反映生效上限，网关侧二次强制。
 
 ```go
 plan, err := att.GetUploadPlan(ctx, "images/2026/12/example.jpg", &remote.PresignOptions{
@@ -465,7 +475,8 @@ if (plan.mode === "put-url") {
 - `opts.ContentType`：OSS/COS 签入请求头；七牛云转换为上传策略的 `mimeLimit` 限制，
   服务端校验文件真实 MimeType，不匹配时返回 403；
 - 直传体积上限：七牛云由 `QiniuStruct.MaxUploadSize` 写入上传策略的 `fsizeLimit`
-  （零表示不限制），超限上传由七牛服务端直接拒绝；OSS/COS 无对等配置；
+  （零表示不限制），超限上传由七牛服务端直接拒绝；OSS/COS 无对等配置，但可用
+  `PresignOptions.MaxBytes` 在 form-token 模式下按次下发 `content-length-range` 条件（见上文）；
 - 自定义元数据：COS 自动补齐 `x-cos-meta-` 前缀，七牛云自动补齐 `x-qn-meta-` 前缀
   （空值字段会被丢弃，七牛服务端拒绝空值元数据）；
 - COS 预签名默认签入 Host，客户端必须使用返回的域名上传，不可改写；

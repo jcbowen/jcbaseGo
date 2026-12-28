@@ -85,6 +85,16 @@ type PresignOptions struct {
 	// 「保持默认行为」的别名放行；
 	// 显式传入存储类型不支持的模式返回包装 ErrOptionUnsupported 的错误，不做静默降级。
 	Mode UploadMode
+
+	// MaxBytes 单次上传文件大小上限（字节，可选约束）。
+	// 零值或负数不限制，保持既有默认行为（沿用各存储客户端已配置的体积上限）；
+	// 正数时按存储类型下发（均与客户端已有配置上限并存，服务端按更严者拒绝）：
+	//   - OSS/COS（form-token）：policy conditions 注入官方 content-length-range 条件；
+	//     put-url 模式无法通过预签名约束请求体大小，该字段被忽略（需强约束时改用 form-token）；
+	//   - 七牛（form-token）：PutPolicy.FsizeLimit 收紧为与客户端配置上限中的较小值；
+	//   - selfhost（put-url）：签进 token 的 MaxBytes 收紧为与网关配置中的较小值，
+	//     X-Upload-Max-Bytes 响应头同步反映生效上限，网关侧二次强制。
+	MaxBytes int64
 }
 
 // withContextTimeout 包装一个操作，使其能够响应上下文的取消信号。

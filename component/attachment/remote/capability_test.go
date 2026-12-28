@@ -728,3 +728,176 @@ func TestGetUploadPlan_UnsupportedMode(t *testing.T) {
 		}
 	})
 }
+
+// TestGetUploadPlan_MaxBytes 验证显式 MaxBytes 时各存储按官方协议下发大小上限约束，
+// 零值时不下发（保持既有默认行为），selfhost 仅收紧不放宽。
+func TestGetUploadPlan_MaxBytes(t *testing.T) {
+	const (
+		maxBytes       = int64(1024 * 1024)     // 调用方单次上限 1MB
+		selfhostConfig = int64(2 * 1024 * 1024) // selfhost 网关配置上限 2MB
+	)
+
+	// decodePolicyConditions 从 form-token 计划的 policy 表单域解码 conditions（OSS/COS 通用）。
+	decodePolicyConditions := func(t *testing.T, policyB64 string) []any {
+		t.Helper()
+		policyDoc, err := base64.StdEncoding.DecodeString(policyB64)
+		if err != nil {
+			t.Fatalf("policy base64 decode: %v", err)
+		}
+		var policy struct {
+			Conditions []any `json:"conditions"`
+		}
+		if err := json.Unmarshal(policyDoc, &policy); err != nil {
+			t.Fatalf("policy json unmarshal: %v", err)
+		}
+		return policy.Conditions
+	}
+
+	// findContentLengthRange 在 conditions 中查找 content-length-range 条件，未找到返回 nil。
+	findContentLengthRange := func(conditions []any) []any {
+		for _, cond := range conditions {
+			if arr, ok := cond.([]any); ok && len(arr) == 3 && arr[0] == "content-length-range" {
+				return arr
+			}
+		}
+		return nil
+	}
+
+	// assertMaxCondition 断言 content-length-range 条件存在且上限值正确。
+	assertMaxCondition := func(t *testing.T, conditions []any, want int64) {
+		t.Helper()
+		cond := findContentLengthRange(conditions)
+		if cond == nil {
+			t.Fatalf("conditions = %v, want content-length-range condition", conditions)
+		}
+		// JSON 数字反序列化为 float64，按官方协议下限为 0（仅约束上限）
+		if cond[1] != float64(0) || cond[2] != float64(want) {
+			t.Errorf("content-length-range = %v, want [0 %d]", cond, want)
+		}
+	}
+
+	t.Run("oss/form-token", func(t *testing.T) {
+		client := mustNewClient(t, TypeOSS, OSSConfig(jcbaseGo.OSSStruct{
+			Endpoint:        "https://oss-cn-hangzhou.aliyuncs.com",
+			AccessKeyId:     "test-access-key-id",
+			AccessKeySecret: "test-access-key-secret",
+			BucketName:      "test-bucket",
+		}))
+
+		plan, err := client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg",
+			&PresignOptions{Mode: UploadModeFormToken, MaxBytes: maxBytes})
+		if err != nil {
+			t.Fatalf("GetUploadPlan() error = %v", err)
+		}
+		assertMaxCondition(t, decodePolicyConditions(t, plan.FormFields["policy"]), maxBytes)
+
+		// 零值不下发条件，保持既有行为
+		plan0, err := client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg",
+			&PresignOptions{Mode: UploadModeFormToken})
+		if err != nil {
+			t.Fatalf("GetUploadPlan() error = %v", err)
+		}
+		if cond := findContentLengthRange(decodePolicyConditions(t, plan0.FormFields["policy"])); cond != nil {
+			t.Errorf("zero MaxBytes conditions contains content-length-range = %v, want absent", cond)
+		}
+	})
+
+	t.Run("cos/form-token", func(t *testing.T) {
+		client := mustNewClient(t, TypeCOS, COSConfig(jcbaseGo.COSStruct{
+			Url:       "https://test-bucket.cos.ap-guangzhou.myqcloud.com",
+			SecretId:  "test-secret-id",
+			SecretKey: "test-secret-key",
+		}))
+
+		plan, err := client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg",
+			&PresignOptions{Mode: UploadModeFormToken, MaxBytes: maxBytes})
+		if err != nil {
+			t.Fatalf("GetUploadPlan() error = %v", err)
+		}
+		assertMaxCondition(t, decodePolicyConditions(t, plan.FormFields["policy"]), maxBytes)
+
+		// 零值不下发条件，保持既有行为
+		plan0, err := client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg",
+			&PresignOptions{Mode: UploadModeFormToken})
+		if err != nil {
+			t.Fatalf("GetUploadPlan() error = %v", err)
+		}
+		if cond := findContentLengthRange(decodePolicyConditions(t, plan0.FormFields["policy"])); cond != nil {
+			t.Errorf("zero MaxBytes conditions contains content-length-range = %v, want absent", cond)
+		}
+	})
+
+	t.Run("qiniu/fsize-limit", func(t *testing.T) {
+		client := newTestQiniuClient(t)
+		defer func() { _ = client.Close() }()
+
+		plan, err := client.GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{MaxBytes: maxBytes})
+		if err != nil {
+			t.Fatalf("GetUploadPlan() error = %v", err)
+		}
+
+		// 上传凭证格式为 ak:sign:base64(policy)，第三段可直接解码出 putPolicy JSON
+		parts := strings.SplitN(plan.FormFields["token"], ":", 3)
+		if len(parts) != 3 {
+			t.Fatalf("token = %q, want ak:sign:policy format", plan.FormFields["token"])
+		}
+		policyDoc, err := base64.URLEncoding.DecodeString(parts[2])
+		if err != nil {
+			if policyDoc, err = base64.RawURLEncoding.DecodeString(parts[2]); err != nil {
+				t.Fatalf("token policy decode: %v", err)
+			}
+		}
+		var policy struct {
+			FsizeLimit int64 `json:"fsizeLimit"`
+		}
+		if err := json.Unmarshal(policyDoc, &policy); err != nil {
+			t.Fatalf("putPolicy json unmarshal: %v", err)
+		}
+		if policy.FsizeLimit != maxBytes {
+			t.Errorf("putPolicy fsizeLimit = %d, want %d", policy.FsizeLimit, maxBytes)
+		}
+	})
+
+	t.Run("selfhost/clamp", func(t *testing.T) {
+		// 配置上限 2MB：调用方 1MB → 生效 1MB；调用方 4MB → 收敛到配置 2MB；零值 → 配置 2MB
+		client := newTestSelfHostClient(t, selfhostConfig)
+		cases := []struct {
+			name     string
+			maxBytes int64
+			want     string
+		}{
+			{"tighten", maxBytes, "1048576"},
+			{"no-relax", 4 * 1024 * 1024, "2097152"},
+			{"zero-keep-config", 0, "2097152"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				plan, err := client.GetUploadPlan(context.Background(), "images/test.jpg",
+					&PresignOptions{MaxBytes: tc.maxBytes})
+				if err != nil {
+					t.Fatalf("GetUploadPlan() error = %v", err)
+				}
+				if got := plan.Headers["X-Upload-Max-Bytes"]; got != tc.want {
+					t.Errorf("X-Upload-Max-Bytes = %q, want %q", got, tc.want)
+				}
+			})
+		}
+
+		// 无配置上限时调用方 MaxBytes 直接生效；零值则不下发
+		noLimit := newTestSelfHostClient(t, 0)
+		plan, err := noLimit.GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{MaxBytes: maxBytes})
+		if err != nil {
+			t.Fatalf("GetUploadPlan() error = %v", err)
+		}
+		if got := plan.Headers["X-Upload-Max-Bytes"]; got != "1048576" {
+			t.Errorf("X-Upload-Max-Bytes = %q, want 1048576", got)
+		}
+		plan0, err := noLimit.GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{})
+		if err != nil {
+			t.Fatalf("GetUploadPlan() error = %v", err)
+		}
+		if got := plan0.Headers["X-Upload-Max-Bytes"]; got != "" {
+			t.Errorf("X-Upload-Max-Bytes = %q, want empty", got)
+		}
+	})
+}

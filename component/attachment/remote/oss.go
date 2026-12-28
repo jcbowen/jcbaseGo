@@ -363,6 +363,8 @@ func (c *OSSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 }
 
 // buildFormTokenPlan 生成 OSS PostObject 表单签名的 form-token 直传计划。
+// 显式设置 opts.MaxBytes 时在 policy conditions 注入官方 content-length-range
+// 大小上限条件（仅 form-token 分支生效，语义见 PresignOptions.MaxBytes 注释）。
 //
 // 协议说明（阿里云「服务端签名后直传」）：客户端以 multipart/form-data 将
 // FormFields 与文件字段 file 一并 POST 至 bucket 域名，OSS 校验 policy 的
@@ -402,6 +404,13 @@ func (c *OSSClient) buildFormTokenPlan(remotePath string, opts *PresignOptions, 
 	conditions := []any{
 		map[string]string{"bucket": c.bucket},
 		map[string]string{"key": remotePath},
+	}
+
+	// 可选大小上限：显式设置 MaxBytes 时注入官方 content-length-range 条件
+	// （下限 0 表示仅约束上限，不禁止空文件）；put-url 模式无法下发该约束，
+	// 该字段仅在 form-token 分支生效（语义见 PresignOptions.MaxBytes 注释）
+	if opts.MaxBytes > 0 {
+		conditions = append(conditions, []any{"content-length-range", int64(0), opts.MaxBytes})
 	}
 
 	fields := map[string]string{
@@ -452,6 +461,9 @@ func (c *OSSClient) buildFormTokenPlan(remotePath string, opts *PresignOptions, 
 
 // formUploadURL 由配置的 Endpoint 构造 PostObject 的提交地址。
 // PostObject 请求行为 POST /（bucket 域名根路径），不得拼接对象键。
+// endpoint 为 OSS 默认地域域名（如 oss-cn-hangzhou.aliyuncs.com）时拼接 bucket 前缀；
+// 已是以 bucket+"." 开头的完整 bucket 域名（如 CNAME 解析到 bucket 的自定义域名）
+// 直接使用，避免拼出 bucket.bucket.example.com 这类错误地址。
 //
 // 参数：
 //   - endpoint string: OSS 访问域名，允许带协议头与端口
@@ -469,6 +481,11 @@ func formUploadURL(endpoint, bucket string) string {
 	}
 	if i := strings.Index(host, "/"); i >= 0 {
 		host = host[:i]
+	}
+
+	// endpoint 已携带 bucket 前缀（完整 bucket 域名 / 已含前缀的 CNAME）时不再重复拼接
+	if bucket != "" && strings.HasPrefix(host, bucket+".") {
+		return fmt.Sprintf("%s://%s", scheme, host)
 	}
 
 	return fmt.Sprintf("%s://%s.%s", scheme, bucket, host)

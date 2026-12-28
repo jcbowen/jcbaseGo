@@ -332,6 +332,8 @@ func (c *COSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 }
 
 // buildFormTokenPlan 生成 COS PostObject 表单签名的 form-token 直传计划。
+// 显式设置 opts.MaxBytes 时在 policy conditions 注入官方 content-length-range
+// 大小上限条件（语义见 PresignOptions.MaxBytes 注释）。
 // POST 提交到 bucket 域名根路径（POST /），key 由表单域指定，无需编码进 URL。
 //
 // 签名流程（腾讯云官方 PostObject 规范，与常规请求签名不同，与阿里云 OSS 同构但
@@ -384,6 +386,13 @@ func (c *COSClient) buildFormTokenPlan(remotePath string, opts *PresignOptions, 
 		map[string]string{"q-ak": c.secretID},
 		map[string]string{"q-sign-time": keyTime},
 	}
+
+	// 可选大小上限：显式设置 MaxBytes 时注入官方 content-length-range 条件
+	// （下限 0 表示仅约束上限，不禁止空文件）；语义见 PresignOptions.MaxBytes 注释
+	if opts.MaxBytes > 0 {
+		conditions = append(conditions, []any{"content-length-range", int64(0), opts.MaxBytes})
+	}
+
 	for metaKey, value := range metas {
 		conditions = append(conditions, map[string]string{metaKey: value})
 	}

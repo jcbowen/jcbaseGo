@@ -364,6 +364,10 @@ func (c *QiniuClient) GetUploadPlan(ctx context.Context, remotePath string, opts
 		if opts.ContentType != "" {
 			putPolicy.MimeLimit = opts.ContentType
 		}
+		// 按次收紧体积上限：调用方 MaxBytes 仅能收紧（取与客户端配置上限的较小值），不能放宽
+		if opts.MaxBytes > 0 && (c.maxUploadSize <= 0 || opts.MaxBytes < c.maxUploadSize) {
+			putPolicy.FsizeLimit = opts.MaxBytes
+		}
 		for key, value := range opts.Metadata {
 			signKey := qiniuMetaKey(key)
 			// 七牛云要求 x-qn-meta- 字段值非空（SDK 同样丢弃空值），空值会导致服务端拒绝表单
