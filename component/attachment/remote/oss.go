@@ -3,6 +3,10 @@ package remote
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +28,13 @@ type OSSConfig jcbaseGo.OSSStruct
 type OSSClient struct {
 	client *oss.Client
 	bucket string
+
+	// endpoint 记录配置的原始访问域名，供 PostObject 表单签名分支构造 bucket 上传域名
+	endpoint string
+	// accessKeyID / accessKeySecret 为静态凭证副本，仅用于 PostObject policy 的
+	// 本地 HMAC 签名（V1 签名不经过 SDK），不参与其他网络请求
+	accessKeyID     string
+	accessKeySecret string
 }
 
 // regionFromEndpoint 从 OSS 访问域名推导地域 ID。
@@ -75,7 +86,13 @@ func NewOSSClient(config OSSConfig) (*OSSClient, error) {
 	// 创建客户端
 	client := oss.NewClient(clientConfig)
 
-	return &OSSClient{client: client, bucket: config.BucketName}, nil
+	return &OSSClient{
+		client:          client,
+		bucket:          config.BucketName,
+		endpoint:        config.Endpoint,
+		accessKeyID:     config.AccessKeyId,
+		accessKeySecret: config.AccessKeySecret,
+	}, nil
 }
 
 // Upload 实现了Client接口的Upload方法。
@@ -254,8 +271,11 @@ func (c *OSSClient) Exists(ctx context.Context, remotePath string) (bool, error)
 	return false, &Error{Op: "Exists", Err: err}
 }
 
-// GetUploadPlan 生成用于上传指定对象的自描述直传计划（put-url 模式，OSS 为 V4 签名 OSS4-HMAC-SHA256）。
-// 客户端需按 plan.Method（PUT）原样携带 plan.Headers 将文件体上传至 plan.URL。
+// GetUploadPlan 生成用于上传指定对象的自描述直传计划。
+// 默认（Mode 为空或 UploadModePutURL）返回 put-url 模式（OSS SDK V4 签名
+// OSS4-HMAC-SHA256 预签名 PUT）；显式指定 UploadModeFormToken 时返回 PostObject
+// 表单签名的 multipart 直传计划（适用于 uni.uploadFile 等仅支持 multipart 的客户端）；
+// 显式传入其他未知模式返回包装 ErrOptionUnsupported 的错误，不做静默降级。
 //
 // 参数：
 //   - ctx context.Context: 上下文
@@ -263,7 +283,7 @@ func (c *OSSClient) Exists(ctx context.Context, remotePath string) (bool, error)
 //   - opts *PresignOptions: 预签名选项，nil 时表示使用默认选项（仅签名 bucket 与 key，默认有效期 10 分钟）
 //
 // 返回值：
-//   - *UploadPlan: 自描述上传计划（Mode=put-url），恒为非 nil（出错时为 nil）
+//   - *UploadPlan: 自描述上传计划（Mode=put-url 或 form-token），恒为非 nil（出错时为 nil）
 //   - error: 生成过程中出现的错误
 //
 // 签名契约（浏览器直传必读）：
@@ -289,6 +309,20 @@ func (c *OSSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 	case <-ctx.Done():
 		return nil, &Error{Op: "GetUploadPlan", Err: ctx.Err()}
 	default:
+	}
+
+	// 显式 Mode 校验：未知模式报错；显式 form-token 走 PostObject 表单签名分支
+	// （阿里云「服务端签名后直传」最佳实践，适用于 uni.uploadFile 等仅支持
+	// multipart/form-data 的客户端）；其余情况维持 put-url 默认行为。
+	if opts != nil && opts.Mode != "" && opts.Mode != UploadModePutURL {
+		if opts.Mode != UploadModeFormToken {
+			return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("%w: OSS 不支持上传模式 %q（支持 put-url / form-token）", ErrOptionUnsupported, opts.Mode)}
+		}
+		expires := defaultPresignExpires
+		if opts.Expires > 0 {
+			expires = opts.Expires
+		}
+		return c.buildFormTokenPlan(remotePath, opts, expires)
 	}
 
 	expires := defaultPresignExpires
@@ -326,6 +360,118 @@ func (c *OSSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 		Headers:   headers,
 		ExpiresAt: time.Now().Add(expires),
 	}, nil
+}
+
+// buildFormTokenPlan 生成 OSS PostObject 表单签名的 form-token 直传计划。
+//
+// 协议说明（阿里云「服务端签名后直传」）：客户端以 multipart/form-data 将
+// FormFields 与文件字段 file 一并 POST 至 bucket 域名，OSS 校验 policy 的
+// Signature（HMAC-SHA1）后落对象。与 put-url 模式安全边界对等——policy 的
+// conditions 精确锁定 bucket 与 key，拿到凭证的客户端只能上传到签发时的对象路径。
+//
+// 表单字段构成：
+//   - key: 目标对象键（conditions 中精确匹配）
+//   - policy: Base64(JSON{expiration, conditions})
+//   - OSSAccessKeyId / Signature: V1 签名，Base64(HMAC-SHA1(policy, AccessKeySecret))
+//   - success_action_status: 200（成功时返回空文档与 200，避免客户端解析 XML）
+//   - x-oss-content-type: opts.ContentType 非空时下发，优先级高于文件表单域自带的
+//     Content-Type，规避客户端（浏览器/uni.uploadFile）自动补的类型不一致问题
+//   - x-oss-meta-xxx: 自定义元数据（同时在 policy conditions 中声明）
+//
+// 与 put-url 的取舍：本模式不签 Content-Length 范围限制（content-length-range），
+// 超限文件由调用方在 presign 请求参数校验阶段拦截；如需服务端硬校验可在此追加。
+//
+// 参数：
+//   - remotePath string: 对象在存储桶中的路径（Key）
+//   - opts *PresignOptions: 预签名选项（由 GetUploadPlan 保证非 nil）
+//   - expires time.Duration: 凭证有效期
+//
+// 返回值：
+//   - *UploadPlan: form-token 模式上传计划
+//   - error: policy 序列化失败时返回错误
+//
+// 使用示例：
+//
+//	plan, err := client.GetUploadPlan(ctx, "images/2026/12/xxx.png",
+//		&remote.PresignOptions{Mode: remote.UploadModeFormToken,
+//			Expires: 10 * time.Minute, ContentType: "image/jpeg"})
+//	// 客户端：multipart POST plan.URL，逐个写入 plan.FormFields，文件字段为 plan.FileField
+func (c *OSSClient) buildFormTokenPlan(remotePath string, opts *PresignOptions, expires time.Duration) (*UploadPlan, error) {
+	expiration := time.Now().Add(expires).UTC().Format("2006-01-02T15:04:05.000Z")
+
+	conditions := []any{
+		map[string]string{"bucket": c.bucket},
+		map[string]string{"key": remotePath},
+	}
+
+	fields := map[string]string{
+		"key":                   remotePath,
+		"success_action_status": "200",
+	}
+
+	if opts.ContentType != "" {
+		fields["x-oss-content-type"] = opts.ContentType
+	}
+
+	// 自定义元数据：表单域与 policy conditions 必须成对出现，缺声明会导致 403；
+	// 后缀字符限制与 COS 官方一致（仅减号/数字/小写字母，大写转小写），
+	// 非法键在生成计划时直接报错而非静默跳过，避免调用方误以为元数据已生效
+	for key, value := range opts.Metadata {
+		metaKey, err := validateMetaSuffix("x-oss-meta-", key)
+		if err != nil {
+			return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("%w: %v", ErrOptionUnsupported, err)}
+		}
+		fields[metaKey] = value
+		conditions = append(conditions, map[string]string{metaKey: value})
+	}
+
+	policyDoc, err := json.Marshal(map[string]any{
+		"expiration": expiration,
+		"conditions": conditions,
+	})
+	if err != nil {
+		return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("序列化 policy 失败: %w", err)}
+	}
+	policy := base64.StdEncoding.EncodeToString(policyDoc)
+
+	mac := hmac.New(sha1.New, []byte(c.accessKeySecret))
+	mac.Write([]byte(policy))
+	fields["policy"] = policy
+	fields["OSSAccessKeyId"] = c.accessKeyID
+	fields["Signature"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))
+
+	return &UploadPlan{
+		Mode:       UploadModeFormToken,
+		Method:     http.MethodPost,
+		URL:        formUploadURL(c.endpoint, c.bucket),
+		FormFields: fields,
+		FileField:  "file",
+		ExpiresAt:  time.Now().Add(expires),
+	}, nil
+}
+
+// formUploadURL 由配置的 Endpoint 构造 PostObject 的提交地址。
+// PostObject 请求行为 POST /（bucket 域名根路径），不得拼接对象键。
+//
+// 参数：
+//   - endpoint string: OSS 访问域名，允许带协议头与端口
+//   - bucket string: 存储桶名称
+//
+// 返回值：
+//   - string: 形如 https://{bucket}.{host} 的上传域名
+func formUploadURL(endpoint, bucket string) string {
+	scheme := "https"
+	host := endpoint
+
+	if i := strings.Index(host, "://"); i >= 0 {
+		scheme = host[:i]
+		host = host[i+3:]
+	}
+	if i := strings.Index(host, "/"); i >= 0 {
+		host = host[:i]
+	}
+
+	return fmt.Sprintf("%s://%s.%s", scheme, bucket, host)
 }
 
 // PresignUpload 生成用于上传指定对象的预签名三元组（URL + 已签名请求头）。

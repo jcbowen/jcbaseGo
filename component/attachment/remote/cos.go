@@ -3,6 +3,11 @@ package remote
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,6 +61,13 @@ var cosSignHeaders = map[string]struct{}{
 // 注意：COSClient是并发安全的，因为底层COS SDK客户端本身是并发安全的。
 type COSClient struct {
 	client *cos.Client
+
+	// 以下副本用于 PostObject 表单签名（COS SDK 的 Presign 仅支持 PUT 预签名，
+	// 表单签名的密钥推导流程需要原始凭证，与 OSSClient 保存副本的口径一致）。
+	secretID     string // SecretId，表单域 q-ak 与 policy 必含条件的取值
+	secretKey    string // SecretKey，SignKey 推导密钥
+	sessionToken string // 临时密钥的安全令牌，非空时下发 x-cos-security-token 表单域
+	bucketURL    string // 表单提交地址（bucket 域名根路径，POST /）
 }
 
 // NewCOSClient 创建一个新的COS客户端。
@@ -93,7 +105,13 @@ func NewCOSClient(config COSConfig) (*COSClient, error) {
 		},
 	})
 
-	return &COSClient{client: client}, nil
+	return &COSClient{
+		client:       client,
+		secretID:     config.SecretId,
+		secretKey:    config.SecretKey,
+		sessionToken: config.Token,
+		bucketURL:    strings.TrimSuffix(bucketURL, "/"),
+	}, nil
 }
 
 // Upload 实现了Client接口的Upload方法。
@@ -245,8 +263,12 @@ func (c *COSClient) Exists(ctx context.Context, remotePath string) (bool, error)
 	return false, &Error{Op: "Exists", Err: err}
 }
 
-// GetUploadPlan 生成用于上传指定对象的自描述直传计划（put-url 模式）。
-// 客户端需按 plan.Method（PUT）携带 plan.Headers 将文件体上传至 plan.URL。
+// GetUploadPlan 生成用于上传指定对象的自描述直传计划。
+// 默认（Mode 为空或 UploadModePutURL）返回 put-url 模式（V1 请求签名预签名 PUT）；
+// 显式指定 UploadModeFormToken 时返回 COS PostObject 表单签名的 multipart 直传计划
+// （适用于 uni.uploadFile 等仅支持 multipart/form-data 的客户端）；
+// 显式传入其他未知模式返回包装 ErrOptionUnsupported 的错误，不做静默降级。
+// 客户端需按 plan.Mode 分流执行，无需感知具体存储类型。
 //
 // 参数：
 //   - ctx context.Context: 上下文
@@ -254,7 +276,7 @@ func (c *COSClient) Exists(ctx context.Context, remotePath string) (bool, error)
 //   - opts *PresignOptions: 预签名选项，nil 时表示使用默认选项（默认有效期 10 分钟，不签名额外请求头）
 //
 // 返回值：
-//   - *UploadPlan: 自描述上传计划（Mode=put-url），恒为非 nil（出错时为 nil）
+//   - *UploadPlan: 自描述上传计划（Mode=put-url 或 form-token），恒为非 nil（出错时为 nil）
 //   - error: 生成过程中出现的错误
 //
 // 说明：
@@ -276,6 +298,19 @@ func (c *COSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 	default:
 	}
 
+	// 显式 Mode 校验：未知模式报错，显式 form-token 走 PostObject 表单签名分支
+	// （腾讯云「服务端签名后直传」，适用于 uni.uploadFile 等仅支持 multipart 的客户端）
+	if opts != nil && opts.Mode != "" && opts.Mode != UploadModePutURL {
+		if opts.Mode != UploadModeFormToken {
+			return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("%w: COS 不支持上传模式 %q（支持 put-url / form-token）", ErrOptionUnsupported, opts.Mode)}
+		}
+		expires := defaultPresignExpires
+		if opts.Expires > 0 {
+			expires = opts.Expires
+		}
+		return c.buildFormTokenPlan(remotePath, opts, expires)
+	}
+
 	expires := defaultPresignExpires
 	if opts != nil && opts.Expires > 0 {
 		expires = opts.Expires
@@ -294,6 +329,125 @@ func (c *COSClient) GetUploadPlan(ctx context.Context, remotePath string, opts *
 		Headers:   signedHeaders,
 		ExpiresAt: time.Now().Add(expires),
 	}, nil
+}
+
+// buildFormTokenPlan 生成 COS PostObject 表单签名的 form-token 直传计划。
+// POST 提交到 bucket 域名根路径（POST /），key 由表单域指定，无需编码进 URL。
+//
+// 签名流程（腾讯云官方 PostObject 规范，与常规请求签名不同，与阿里云 OSS 同构但
+// 密钥推导为两层）：
+//
+//  1. KeyTime = "StartTimestamp;EndTimestamp"
+//  2. SignKey      = hex(HMAC-SHA1(SecretKey 为密钥, KeyTime 为消息))
+//  3. StringToSign = hex(SHA1(policy JSON 明文))（policy 的 Base64 串仅用于表单域提交）
+//  4. Signature    = hex(HMAC-SHA1(SignKey（字符串密钥）, StringToSign 为消息))
+//
+// policy conditions 除锁定 key 外，官方要求必含 q-sign-algorithm、q-ak、q-sign-time
+// 三个精确匹配条件（缺声明会导致签名校验失败）；x-cos-meta-* 自定义元数据同样
+// 需要表单域与 policy conditions 成对出现。
+//
+// 表单域顺序契约：签名表单字段需在 file 之前、file 必须为整个表单最后一个域。
+//
+// 参数：
+//   - remotePath string: 对象在存储桶中的路径（Key）
+//   - opts *PresignOptions: 预签名选项（ContentType/Metadata 参与签名与表单）
+//   - expires time.Duration: policy 与 KeyTime 的有效期
+//
+// 返回值：
+//   - *UploadPlan: form-token 模式的上传计划
+//   - error: policy 序列化或元数据键非法时返回
+//
+// 使用示例：
+//
+//	plan, err := client.GetUploadPlan(ctx, "images/2026/12/xxx.jpg",
+//		&remote.PresignOptions{Mode: remote.UploadModeFormToken,
+//			ContentType: "image/jpeg", Expires: 10 * time.Minute})
+//	// 前端：multipart POST plan.URL，逐个写入 plan.FormFields，文件域 plan.FileField 在最后
+func (c *COSClient) buildFormTokenPlan(remotePath string, opts *PresignOptions, expires time.Duration) (*UploadPlan, error) {
+	now := time.Now()
+	keyTime := fmt.Sprintf("%d;%d", now.Unix(), now.Add(expires).Unix())
+
+	// 自定义元数据：OSS/COS 官方限制一致（后缀仅减号/数字/小写字母，大写转小写），
+	// 非法键在生成计划时直接报错而非静默丢弃，避免调用方误以为元数据已生效
+	metas := make(map[string]string, len(opts.Metadata))
+	for key, value := range opts.Metadata {
+		metaKey, err := validateMetaSuffix("x-cos-meta-", key)
+		if err != nil {
+			return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("%w: %v", ErrOptionUnsupported, err)}
+		}
+		metas[metaKey] = value
+	}
+
+	conditions := []any{
+		map[string]string{"key": remotePath},
+		map[string]string{"q-sign-algorithm": "sha1"},
+		map[string]string{"q-ak": c.secretID},
+		map[string]string{"q-sign-time": keyTime},
+	}
+	for metaKey, value := range metas {
+		conditions = append(conditions, map[string]string{metaKey: value})
+	}
+
+	policyDoc, err := json.Marshal(map[string]any{
+		"expiration": now.Add(expires).UTC().Format("2006-01-02T15:04:05.000Z"),
+		"conditions": conditions,
+	})
+	if err != nil {
+		return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("序列化 policy 失败: %w", err)}
+	}
+	policy := base64.StdEncoding.EncodeToString(policyDoc)
+
+	// 两层密钥推导：SignKey ← SecretKey×KeyTime；Signature ← SignKey×StringToSign。
+	// StringToSign 对 Marshal 出的 policy JSON 明文计算（官方规范步骤 5「策略（Policy）文本」），
+	// Base64 串仅用于 policy 表单域提交，二者不可混用（错用会导致服务端校验 403）
+	signKey := hexSignKey(c.secretKey, keyTime)
+	stringToSign := hexSHA1(string(policyDoc))
+	mac := hmac.New(sha1.New, []byte(signKey))
+	mac.Write([]byte(stringToSign))
+	signature := hex.EncodeToString(mac.Sum(nil))
+
+	fields := map[string]string{
+		"key":                   remotePath,
+		"policy":                policy,
+		"q-sign-algorithm":      "sha1",
+		"q-ak":                  c.secretID,
+		"q-key-time":            keyTime,
+		"q-signature":           signature,
+		"success_action_status": "200",
+	}
+	if opts.ContentType != "" {
+		// COS 表单上传不使用客户端自动携带的 MIME，需显式指定 Content-Type 表单域
+		fields["Content-Type"] = opts.ContentType
+	}
+	if c.sessionToken != "" {
+		fields["x-cos-security-token"] = c.sessionToken
+	}
+	for metaKey, value := range metas {
+		fields[metaKey] = value
+	}
+
+	return &UploadPlan{
+		Mode:       UploadModeFormToken,
+		Method:     http.MethodPost,
+		URL:        c.bucketURL,
+		FormFields: fields,
+		FileField:  "file",
+		ExpiresAt:  now.Add(expires),
+	}, nil
+}
+
+// hexSignKey 计算 COS PostObject 签名的 SignKey：hex(HMAC-SHA1(key, message))。
+// PostObject 的两层签名（SignKey → Signature）均使用十六进制小写字符串。
+func hexSignKey(key, message string) string {
+	mac := hmac.New(sha1.New, []byte(key))
+	mac.Write([]byte(message))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// hexSHA1 计算消息的 SHA1 十六进制小写摘要（COS PostObject 的 StringToSign）。
+func hexSHA1(message string) string {
+	sum := sha1.Sum([]byte(message))
+	return hex.EncodeToString(sum[:])
 }
 
 // PresignUpload 生成用于上传指定对象的预签名三元组（URL + 已签名请求头）。

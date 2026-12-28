@@ -3,6 +3,7 @@ package remote
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Capability 强类型能力标识。
@@ -153,4 +154,48 @@ func capUnsupported(reason string) CapabilityStatus {
 //   - CapabilityStatus: Supported=true，Available=false
 func capUnavailable(reason string) CapabilityStatus {
 	return CapabilityStatus{Supported: true, Reason: reason}
+}
+
+// validateMetaSuffix 校验并规范化 form-token 模式的自定义元数据后缀。
+// OSS 与 COS 官方限制逐字一致：后缀仅支持减号（-）、数字与英文字母（a~z），
+// 大写字母转小写，不支持下划线在内的其他字符；空后缀同样非法。
+// 非法键在生成计划时直接报错而非静默丢弃/下发，既避免调用方误以为元数据已生效，
+// 也避免上传阶段才收到服务端难以定位的 400/403。
+//
+// 参数：
+//   - prefix string: 元数据表单域前缀（x-oss-meta- / x-cos-meta-）
+//   - key string: 调用方传入的原始元数据键（允许带或不带前缀、任意大小写）
+//
+// 返回值：
+//   - string: 规范化后的完整表单域键（prefix + 合法小写后缀）
+//   - error: 后缀为空或含白名单外字符时返回错误（调用方需包装 ErrOptionUnsupported）
+//
+// 使用示例：
+//
+//	metaKey, err := validateMetaSuffix("x-oss-meta-", "User-ID") // "x-oss-meta-user-id", nil
+func validateMetaSuffix(prefix, key string) (string, error) {
+	suffix := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(key)), prefix)
+	switch {
+	case suffix == "":
+		return "", fmt.Errorf("元数据键 %q 非法：%s 后缀不能为空", key, prefix)
+	case !isValidMetaSuffix(suffix):
+		return "", fmt.Errorf("元数据键 %q 非法：%s 后缀仅支持减号、数字与小写字母", key, prefix)
+	}
+	return prefix + suffix, nil
+}
+
+// isValidMetaSuffix 判断小写元数据后缀是否全部由白名单字符（a-z、0-9、-）组成。
+//
+// 参数：
+//   - suffix string: 已转小写、去前缀的元数据后缀
+//
+// 返回值：
+//   - bool: 全部字符合法返回 true，否则 false
+func isValidMetaSuffix(suffix string) bool {
+	for _, r := range suffix {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+			return false
+		}
+	}
+	return true
 }

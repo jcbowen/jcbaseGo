@@ -390,7 +390,7 @@ func main() {
 | 能力 | OSS | COS | 七牛云 | selfhost | FTP/SFTP |
 | --- | --- | --- | --- | --- | --- |
 | 上传 / 下载 / 删除 / 列表 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 预签名上传（直传计划） | ✅（put-url 模式） | ✅（put-url 模式） | ✅（form-token 模式） | ✅（put-url，签名网关） | ❌ |
+| 预签名上传（直传计划） | ✅（put-url + form-token） | ✅（put-url + form-token） | ✅（form-token） | ✅（put-url，签名网关） | ❌ |
 | 预签名下载 | ✅ | ✅ | ✅（依赖 DownloadDomain） | ✅ | ❌ |
 | 对象存在性探测 | ✅ | ✅ | ✅ | ✅ | ❌（按存在处理） |
 | 元信息读取 | ✅ | ✅ | ✅ | ✅ | ❌ |
@@ -405,6 +405,12 @@ func main() {
 
 当需要由客户端直传文件到对象存储时，调用 `GetUploadPlan` 生成自描述上传计划，前端按
 `plan.Mode` 分流执行，无需感知具体存储类型。目前 `oss`、`cos` 与 `qiniu` 支持该能力。
+
+显式 Mode 语义（`PresignOptions.Mode`）：
+- 空值或 `put-url`：保持各存储默认行为（OSS/COS/selfhost 为 put-url，七牛为 form-token），旧调用方零改动；
+- `form-token`：OSS/COS 走 PostObject 表单签名分支（服务端签名后直传），七牛为其唯一实现；
+- 显式传入存储类型不支持的模式（如 selfhost 请求 form-token、未知模式值）返回包装
+  `remote.ErrOptionUnsupported` 的错误，**不做静默降级**。
 
 ```go
 plan, err := att.GetUploadPlan(ctx, "images/2026/12/example.jpg", &remote.PresignOptions{
@@ -430,27 +436,29 @@ if (plan.mode === "put-url") {
         body: file,
     });
 } else if (plan.mode === "form-token") {
-    // 七牛云：multipart/form-data 先写 plan.form_fields，最后写文件字段
+    // 七牛云 / OSS / COS：multipart/form-data 先写 plan.form_fields，最后写文件字段
+    // （表单域由服务端签好：七牛为 token/key，OSS 为 policy/OSSAccessKeyId/Signature，
+    //  COS 为 policy/q-sign-* 系列，客户端无需理解，原样透传即可）
     const form = new FormData();
     for (const [key, value] of Object.entries(plan.form_fields)) {
-        form.append(key, value);        // token、key、元数据字段
+        form.append(key, value);        // 签名、key、元数据字段
     }
-    form.append(plan.file_field, file); // "file"
+    form.append(plan.file_field, file); // "file"，必须为最后一个表单域（OSS/COS 官方协议要求）
     await fetch(plan.url, { method: plan.method, body: form }); // POST
 }
 ```
 
 `UploadPlan` 结构：
 
-| 字段 | put-url 模式（OSS/COS） | form-token 模式（七牛云） |
+| 字段 | put-url 模式（OSS/COS/selfhost） | form-token 模式（七牛云/OSS/COS） |
 | --- | --- | --- |
 | `Mode` | `put-url` | `form-token` |
 | `Method` | `PUT` | `POST` |
-| `URL` | 预签名对象 URL | 上传域名（默认 `https://upload.qiniup.com`） |
+| `URL` | 预签名对象 URL | 表单提交地址（七牛默认 `https://upload.qiniup.com`；OSS/COS 为 bucket 域名根路径） |
 | `Headers` | 已签名请求头，需原样携带 | 空 |
-| `FormFields` | 空 | 表单字段（`token` / `key` / `x-qn-meta-*`） |
+| `FormFields` | 空 | 表单字段（七牛：`token` / `key` / `x-qn-meta-*`；OSS：`key` / `policy` / `OSSAccessKeyId` / `Signature`；COS：`key` / `policy` / `q-sign-*` 系列） |
 | `FileField` | 空 | `file` |
-| `ExpiresAt` | 签名到期时间 | 凭证到期时间 |
+| `ExpiresAt` | 签名到期时间 | 凭证/policy 到期时间 |
 
 #### 平台差异说明（仍需了解的行为差异）
 
@@ -616,6 +624,22 @@ func main() {
 - COS 支持使用永久密钥或 STS 临时密钥生成预签名 URL；使用临时密钥时需在 `COSStruct.Token` 中传入 SessionToken，生成的 URL 会自动携带 `x-cos-security-token`。
 - 预签名有效期最长不超过 7 天（604800 秒），超出会返回错误；`Expires` 为零时默认使用 10 分钟。
 - 远程客户端实例在首次调用时创建并缓存在 `Attachment` 实例中，同一实例重复调用时直接复用，无需重复创建；若运行期间修改了 `RemoteConfig`，会自动重建客户端。
+
+COS 也支持 form-token 模式（PostObject 表单签名，服务端签名后直传）：在 `opts` 中显式指定
+`Mode: remote.UploadModeFormToken` 即可，适用于 `uni.uploadFile` 等仅支持 multipart/form-data
+的客户端。签名流程（腾讯云官方规范，与 OSS 同构但密钥推导为两层）：
+KeyTime（`start;end` 时间戳）→ SignKey = hex(HMAC-SHA1(SecretKey, KeyTime)) →
+StringToSign = hex(SHA1(policy JSON 明文))（官方步骤 5「策略（Policy）文本」即 Marshal 出的
+JSON 原文；Base64 串仅用于 policy 表单域提交，二者不可混用）→
+Signature = hex(HMAC-SHA1(SignKey, StringToSign))。
+前端拿到 plan 后与七牛 form-token 同样处理（multipart POST plan.url，逐个写入 form_fields，
+文件字段固定 `file` 且必须为最后一个表单域）。注意：
+
+- 自定义元数据后缀 OSS/COS 官方限制逐字一致：仅支持减号、数字与小写字母
+  （大写自动转小写、不支持下划线在内的其他字符），非法键（含空后缀）在生成计划时
+  返回包装 `ErrOptionUnsupported` 的错误而非静默生效/下发；
+- 使用 STS 临时密钥时，`x-cos-security-token` 表单域会自动下发；
+- `Content-Type` 以表单域显式下发（COS 表单上传不使用客户端自动携带的 MIME）。
 
 #### 七牛云客户端直传（form-token 模式）
 

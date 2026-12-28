@@ -321,9 +321,12 @@ func (c *SelfHostClient) buildURL(remotePath string, p sign.Payload) (string, er
 	return u.String(), nil
 }
 
-// GetUploadPlan 生成自描述直传计划（put-url 模式）。
+// GetUploadPlan 生成自描述直传计划（仅 put-url 模式）。
 // 返回 Headers 中的 X-Upload-Max-Bytes 供前端在上传前拦截超大文件，
 // 同时该上限已签进 token，网关侧会二次强制，防止绕过前端校验。
+// selfhost 的直传协议是自有签名网关（PUT + 已签名 token），没有表单上传协议，
+// 显式请求 UploadModeFormToken 或其他未知模式返回包装 ErrOptionUnsupported 的错误，
+// 不做静默降级。
 //
 // 参数：
 //   - ctx context.Context: 上下文
@@ -332,8 +335,17 @@ func (c *SelfHostClient) buildURL(remotePath string, p sign.Payload) (string, er
 //
 // 返回值：
 //   - *UploadPlan: put-url 模式的上传计划，出错时为 nil
-//   - error: 键非法或签名失败时返回
+//   - error: 键非法、显式 Mode 不受支持或签名失败时返回
 func (c *SelfHostClient) GetUploadPlan(ctx context.Context, remotePath string, opts *PresignOptions) (*UploadPlan, error) {
+	// 显式 Mode 校验：selfhost 无第三方表单上传协议，form-token 不可实现，
+	// 显式请求时按包内语义报错（对齐 qiniu 对不支持选项「不做静默降级」的先例）
+	if opts != nil && opts.Mode != "" && opts.Mode != UploadModePutURL {
+		if opts.Mode == UploadModeFormToken {
+			return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("%w: selfhost 直传仅支持 put-url 模式（自有签名网关无表单上传协议）", ErrOptionUnsupported)}
+		}
+		return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("%w: selfhost 不支持上传模式 %q", ErrOptionUnsupported, opts.Mode)}
+	}
+
 	// 统一规范化：签名 payload、URL path、落盘 safePath 使用同一个键，
 	// 避免 a/./b.png 这类键在网关侧被 Clean 后与签名 key 比对失败。
 	if remotePath == "" {

@@ -2,7 +2,13 @@ package remote
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -302,6 +308,158 @@ func TestGetUploadPlan_PutURL(t *testing.T) {
 	}
 }
 
+// TestOSSGetUploadPlan_FormToken 验证 OSS 在显式请求 form-token 时返回
+// PostObject 表单签名的自描述上传计划（服务端签名后直传）。
+func TestOSSGetUploadPlan_FormToken(t *testing.T) {
+	client := mustNewClient(t, TypeOSS, OSSConfig(jcbaseGo.OSSStruct{
+		Endpoint:        "https://oss-cn-hangzhou.aliyuncs.com",
+		AccessKeyId:     "test-access-key-id",
+		AccessKeySecret: "test-access-key-secret",
+		BucketName:      "test-bucket",
+	}))
+
+	plan, err := client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{
+		Expires:     10 * time.Minute,
+		ContentType: "image/jpeg",
+		Mode:        UploadModeFormToken,
+	})
+	if err != nil {
+		t.Fatalf("GetUploadPlan() error = %v", err)
+	}
+
+	if plan.Mode != UploadModeFormToken {
+		t.Errorf("GetUploadPlan() mode = %q, want %q", plan.Mode, UploadModeFormToken)
+	}
+	if plan.Method != http.MethodPost {
+		t.Errorf("GetUploadPlan() method = %q, want POST", plan.Method)
+	}
+	if plan.URL != "https://test-bucket.oss-cn-hangzhou.aliyuncs.com" {
+		t.Errorf("GetUploadPlan() url = %q, want bucket host", plan.URL)
+	}
+	if plan.FileField != "file" {
+		t.Errorf("GetUploadPlan() fileField = %q, want file", plan.FileField)
+	}
+	if plan.Headers != nil {
+		t.Errorf("GetUploadPlan() headers = %v, want nil for form-token mode", plan.Headers)
+	}
+	if !plan.ExpiresAt.After(time.Now()) {
+		t.Errorf("GetUploadPlan() expiresAt = %v, want future time", plan.ExpiresAt)
+	}
+
+	// 表单字段完整性与签名可重算校验
+	fields := plan.FormFields
+	if fields["key"] != "images/test.jpg" {
+		t.Errorf("formFields[key] = %q, want images/test.jpg", fields["key"])
+	}
+	if fields["OSSAccessKeyId"] != "test-access-key-id" {
+		t.Errorf("formFields[OSSAccessKeyId] = %q, want test-access-key-id", fields["OSSAccessKeyId"])
+	}
+	if fields["success_action_status"] != "200" {
+		t.Errorf("formFields[success_action_status] = %q, want 200", fields["success_action_status"])
+	}
+	if fields["x-oss-content-type"] != "image/jpeg" {
+		t.Errorf("formFields[x-oss-content-type] = %q, want image/jpeg", fields["x-oss-content-type"])
+	}
+	if fields["policy"] == "" || fields["Signature"] == "" {
+		t.Fatalf("formFields policy/signature is empty")
+	}
+
+	policyDoc, err := base64.StdEncoding.DecodeString(fields["policy"])
+	if err != nil {
+		t.Fatalf("policy is not valid base64: %v", err)
+	}
+	var policy struct {
+		Expiration string `json:"expiration"`
+		Conditions []any  `json:"conditions"`
+	}
+	if err := json.Unmarshal(policyDoc, &policy); err != nil {
+		t.Fatalf("policy is not valid json: %v", err)
+	}
+	if policy.Expiration == "" {
+		t.Errorf("policy expiration is empty")
+	}
+	// conditions 必须同时含 bucket 与 key 的精确匹配
+	var hasBucket, hasKey bool
+	for _, cond := range policy.Conditions {
+		m, ok := cond.(map[string]any)
+		if !ok {
+			continue
+		}
+		if m["bucket"] == "test-bucket" {
+			hasBucket = true
+		}
+		if m["key"] == "images/test.jpg" {
+			hasKey = true
+		}
+	}
+	if !hasBucket || !hasKey {
+		t.Errorf("policy conditions missing bucket/key lock: %s", policyDoc)
+	}
+
+	mac := hmac.New(sha1.New, []byte("test-access-key-secret"))
+	mac.Write([]byte(fields["policy"]))
+	wantSig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	if fields["Signature"] != wantSig {
+		t.Errorf("Signature = %q, want recomputed %q", fields["Signature"], wantSig)
+	}
+
+	// 非法元数据键（下划线/空格/点号）应报错而非静默跳过或下发
+	// （OSS 官方限制与 COS 一致：后缀仅减号、数字与小写字母）
+	for _, badKey := range []string{"user_id", "user name", "user.name"} {
+		_, err = client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{
+			Expires:  10 * time.Minute,
+			Metadata: map[string]string{badKey: "u1"},
+			Mode:     UploadModeFormToken,
+		})
+		if err == nil || !errors.Is(err, ErrOptionUnsupported) {
+			t.Errorf("GetUploadPlan() invalid meta key %q error = %v, want wrapped ErrOptionUnsupported", badKey, err)
+		}
+	}
+
+	// 合法键（含大写自动转小写、带前缀写法）正常下发且签入 policy conditions
+	plan, err = client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{
+		Expires:  10 * time.Minute,
+		Metadata: map[string]string{"User-ID": "u1", "x-oss-meta-sha256": "abc"},
+		Mode:     UploadModeFormToken,
+	})
+	if err != nil {
+		t.Fatalf("GetUploadPlan() valid meta keys error = %v", err)
+	}
+	if plan.FormFields["x-oss-meta-user-id"] != "u1" || plan.FormFields["x-oss-meta-sha256"] != "abc" {
+		t.Errorf("formFields meta = %v, want x-oss-meta-user-id/x-oss-meta-sha256 normalized", plan.FormFields)
+	}
+	decodedPolicy, err := base64.StdEncoding.DecodeString(plan.FormFields["policy"])
+	if err != nil {
+		t.Fatalf("policy is not valid base64: %v", err)
+	}
+	if !strings.Contains(string(decodedPolicy), "x-oss-meta-user-id") {
+		t.Errorf("policy conditions missing x-oss-meta-user-id: %s", decodedPolicy)
+	}
+}
+
+// TestOSSGetUploadPlan_DefaultPutURL 验证不指定 Mode 时 OSS 保持 put-url 默认行为
+// （保证既有 web 版直传调用方零改动）。
+func TestOSSGetUploadPlan_DefaultPutURL(t *testing.T) {
+	client := mustNewClient(t, TypeOSS, OSSConfig(jcbaseGo.OSSStruct{
+		Endpoint:        "https://oss-cn-hangzhou.aliyuncs.com",
+		AccessKeyId:     "test-access-key-id",
+		AccessKeySecret: "test-access-key-secret",
+		BucketName:      "test-bucket",
+	}))
+
+	plan, err := client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg",
+		&PresignOptions{Expires: 10 * time.Minute, ContentType: "image/jpeg"})
+	if err != nil {
+		t.Fatalf("GetUploadPlan() error = %v", err)
+	}
+	if plan.Mode != UploadModePutURL {
+		t.Errorf("GetUploadPlan() mode = %q, want default %q", plan.Mode, UploadModePutURL)
+	}
+	if plan.Method != "PUT" {
+		t.Errorf("GetUploadPlan() method = %q, want PUT", plan.Method)
+	}
+}
+
 // TestQiniuPresignGet_UnsupportedOptions 验证七牛云对显式传入的不支持下载选项报错而非静默忽略。
 func TestQiniuPresignGet_UnsupportedOptions(t *testing.T) {
 	client := newTestQiniuClient(t)
@@ -399,4 +557,174 @@ func assertStatus(t *testing.T, clientName string, caps CapabilitySet, c Capabil
 		t.Errorf("%s %s = {Supported:%v Available:%v}, want {Supported:%v Available:%v}",
 			clientName, c, status.Supported, status.Available, wantSupported, wantAvailable)
 	}
+}
+
+// TestCOSGetUploadPlan_FormToken 验证 COS 在显式请求 form-token 时返回
+// PostObject 表单签名的自描述上传计划（腾讯云官方签名流程，签名三步独立重算）。
+func TestCOSGetUploadPlan_FormToken(t *testing.T) {
+	client := mustNewClient(t, TypeCOS, COSConfig(jcbaseGo.COSStruct{
+		Url:       "https://test-bucket.cos.ap-guangzhou.myqcloud.com",
+		SecretId:  "test-secret-id",
+		SecretKey: "test-secret-key",
+	}))
+
+	plan, err := client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{
+		Expires:     10 * time.Minute,
+		ContentType: "image/jpeg",
+		Metadata:    map[string]string{"UUID": "u1"},
+		Mode:        UploadModeFormToken,
+	})
+	if err != nil {
+		t.Fatalf("GetUploadPlan() error = %v", err)
+	}
+
+	if plan.Mode != UploadModeFormToken {
+		t.Errorf("GetUploadPlan() mode = %q, want %q", plan.Mode, UploadModeFormToken)
+	}
+	if plan.Method != http.MethodPost {
+		t.Errorf("GetUploadPlan() method = %q, want POST", plan.Method)
+	}
+	if plan.URL != "https://test-bucket.cos.ap-guangzhou.myqcloud.com" {
+		t.Errorf("GetUploadPlan() url = %q, want bucket host", plan.URL)
+	}
+	if plan.FileField != "file" {
+		t.Errorf("GetUploadPlan() fileField = %q, want file", plan.FileField)
+	}
+	if plan.Headers != nil {
+		t.Errorf("GetUploadPlan() headers = %v, want nil for form-token mode", plan.Headers)
+	}
+	if !plan.ExpiresAt.After(time.Now()) {
+		t.Errorf("GetUploadPlan() expiresAt = %v, want future time", plan.ExpiresAt)
+	}
+
+	// 表单字段完整性与签名三步独立重算校验（SignKey → StringToSign → Signature）
+	fields := plan.FormFields
+	if fields["key"] != "images/test.jpg" {
+		t.Errorf("formFields[key] = %q, want images/test.jpg", fields["key"])
+	}
+	if fields["q-sign-algorithm"] != "sha1" || fields["q-ak"] != "test-secret-id" {
+		t.Errorf("formFields q-sign-algorithm/q-ak = %q/%q, want sha1/test-secret-id", fields["q-sign-algorithm"], fields["q-ak"])
+	}
+	if fields["Content-Type"] != "image/jpeg" {
+		t.Errorf("formFields[Content-Type] = %q, want image/jpeg", fields["Content-Type"])
+	}
+	// 元数据后缀官方要求小写（大写自动转小写）
+	if fields["x-cos-meta-uuid"] != "u1" {
+		t.Errorf("formFields[x-cos-meta-uuid] = %q, want u1", fields["x-cos-meta-uuid"])
+	}
+	if fields["policy"] == "" || fields["q-key-time"] == "" || fields["q-signature"] == "" {
+		t.Fatalf("formFields policy/q-key-time/q-signature is empty")
+	}
+
+	policyDoc, err := base64.StdEncoding.DecodeString(fields["policy"])
+	if err != nil {
+		t.Fatalf("policy is not valid base64: %v", err)
+	}
+	var policy struct {
+		Expiration string `json:"expiration"`
+		Conditions []any  `json:"conditions"`
+	}
+	if err := json.Unmarshal(policyDoc, &policy); err != nil {
+		t.Fatalf("policy is not valid json: %v", err)
+	}
+	// conditions 必须锁定 key，且官方必含 q-sign-algorithm/q-ak/q-sign-time 三个精确匹配
+	locks := map[string]string{"key": "images/test.jpg", "q-sign-algorithm": "sha1", "q-ak": "test-secret-id", "q-sign-time": fields["q-key-time"], "x-cos-meta-uuid": "u1"}
+	found := map[string]bool{}
+	for _, cond := range policy.Conditions {
+		m, ok := cond.(map[string]any)
+		if !ok {
+			continue
+		}
+		for k, want := range locks {
+			if v, ok := m[k].(string); ok && v == want {
+				found[k] = true
+			}
+		}
+	}
+	for k := range locks {
+		if !found[k] {
+			t.Errorf("policy conditions missing lock %q: %s", k, policyDoc)
+		}
+	}
+
+	// 签名三步重算（官方规范）：SignKey=hex(HMAC-SHA1(SecretKey,KeyTime))
+	// → StringToSign=hex(SHA1(policy JSON 明文))（官方步骤 5「策略文本」，非 Base64 串，
+	//   错用会导致服务端校验 403）→ Signature=hex(HMAC-SHA1(SignKey,StringToSign))
+	signKey := func(key, message string) string {
+		mac := hmac.New(sha1.New, []byte(key))
+		mac.Write([]byte(message))
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	key := signKey("test-secret-key", fields["q-key-time"])
+	stringToSign := func(message string) string {
+		sum := sha1.Sum([]byte(message))
+		return hex.EncodeToString(sum[:])
+	}
+	wantSig := signKey(key, stringToSign(string(policyDoc)))
+	if fields["q-signature"] != wantSig {
+		t.Errorf("q-signature = %q, want recomputed %q", fields["q-signature"], wantSig)
+	}
+
+	// 非法元数据键（含下划线）应报错而非静默生效
+	_, err = client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{
+		Metadata: map[string]string{"user_id": "u1"},
+		Mode:     UploadModeFormToken,
+	})
+	if err == nil || !errors.Is(err, ErrOptionUnsupported) {
+		t.Errorf("GetUploadPlan() invalid meta key error = %v, want wrapped ErrOptionUnsupported", err)
+	}
+
+	// 官方白名单外字符（空格/点号/中文）同样报错，杜绝静默下发
+	for _, badKey := range []string{"user name", "user.name", "用户"} {
+		_, err = client.(UploadPlanner).GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{
+			Metadata: map[string]string{badKey: "u1"},
+			Mode:     UploadModeFormToken,
+		})
+		if err == nil || !errors.Is(err, ErrOptionUnsupported) {
+			t.Errorf("GetUploadPlan() invalid meta key %q error = %v, want wrapped ErrOptionUnsupported", badKey, err)
+		}
+	}
+}
+
+// TestGetUploadPlan_UnsupportedMode 验证显式请求存储类型不支持的模式时
+// 返回包装 ErrOptionUnsupported 的错误，不做静默降级（selfhost 无表单协议、
+// 各平台未知模式一律报错）。
+func TestGetUploadPlan_UnsupportedMode(t *testing.T) {
+	clients := map[string]UploadPlanner{
+		string(TypeSelfHost): mustNewClient(t, TypeSelfHost, SelfHostConfig(jcbaseGo.SelfHostedStruct{
+			RootDir: t.TempDir(), BaseURL: "https://self.example.com/", Secret: "test-secret",
+		})).(UploadPlanner),
+		string(TypeOSS): mustNewClient(t, TypeOSS, OSSConfig(jcbaseGo.OSSStruct{
+			Endpoint:        "https://oss-cn-hangzhou.aliyuncs.com",
+			AccessKeyId:     "test-access-key-id",
+			AccessKeySecret: "test-access-key-secret",
+			BucketName:      "test-bucket",
+		})).(UploadPlanner),
+		string(TypeCOS): mustNewClient(t, TypeCOS, COSConfig(jcbaseGo.COSStruct{
+			Url:       "https://test-bucket.cos.ap-guangzhou.myqcloud.com",
+			SecretId:  "test-secret-id",
+			SecretKey: "test-secret-key",
+		})).(UploadPlanner),
+		string(TypeQiniu): mustNewClient(t, TypeQiniu, QiniuConfig(jcbaseGo.QiniuStruct{
+			AccessKey: "test-ak", SecretKey: "test-sk", Bucket: "test-bucket",
+		})).(UploadPlanner),
+	}
+
+	for name, planner := range clients {
+		t.Run(name+"/unknown-mode", func(t *testing.T) {
+			_, err := planner.GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{Mode: UploadMode("sse")})
+			if err == nil || !errors.Is(err, ErrOptionUnsupported) {
+				t.Errorf("GetUploadPlan() unknown mode error = %v, want wrapped ErrOptionUnsupported", err)
+			}
+		})
+	}
+
+	// selfhost 无表单上传协议，显式 form-token 必须报错
+	t.Run("selfhost/form-token", func(t *testing.T) {
+		planner := clients[string(TypeSelfHost)]
+		_, err := planner.GetUploadPlan(context.Background(), "images/test.jpg", &PresignOptions{Mode: UploadModeFormToken})
+		if err == nil || !errors.Is(err, ErrOptionUnsupported) {
+			t.Errorf("GetUploadPlan() form-token error = %v, want wrapped ErrOptionUnsupported", err)
+		}
+	})
 }

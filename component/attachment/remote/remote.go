@@ -76,6 +76,15 @@ type PresignOptions struct {
 	Expires     time.Duration     // 预签名 URL 的有效期，为零时使用存储类型的默认有效期
 	ContentType string            // 上传文件的 Content-Type，为空时不参与签名（见 PresignUpload 的签名契约说明）
 	Metadata    map[string]string // 自定义元数据，为空时不参与签名
+
+	// Mode 期望的直传协议模式（可选）。
+	// 空值或 UploadModePutURL 时保持各存储类型的既有默认行为（OSS/COS/selfhost 为
+	// put-url，七牛为 form-token），保证旧调用方零改动；
+	// 显式指定 UploadModeFormToken 时，OSS/COS 走 PostObject 表单签名分支（七牛为其
+	// 唯一实现）；显式指定 UploadModePutURL 时 OSS/COS/selfhost 走 put-url、七牛视作
+	// 「保持默认行为」的别名放行；
+	// 显式传入存储类型不支持的模式返回包装 ErrOptionUnsupported 的错误，不做静默降级。
+	Mode UploadMode
 }
 
 // withContextTimeout 包装一个操作，使其能够响应上下文的取消信号。
@@ -217,11 +226,12 @@ type UploadMode string
 // 上传协议模式常量。
 const (
 	// UploadModePutURL 预签名 PUT 模式：客户端按 plan.Method（PUT）携带
-	// plan.Headers 将文件体直接请求到 plan.URL（OSS/COS）。
+	// plan.Headers 将文件体直接请求到 plan.URL（OSS/COS/selfhost）。
 	UploadModePutURL UploadMode = "put-url"
 
 	// UploadModeFormToken 表单凭证模式：客户端以 multipart/form-data 将
-	// plan.FormFields 与文件字段 plan.FileField 一并 POST 到 plan.URL（七牛云）。
+	// plan.FormFields 与文件字段 plan.FileField 一并 POST 到 plan.URL
+	// （OSS/COS 为 PostObject 表单签名，七牛云为上传凭证表单）。
 	UploadModeFormToken UploadMode = "form-token"
 )
 
@@ -239,7 +249,7 @@ type UploadPlan struct {
 	Method     string            // HTTP 方法：put-url 模式为 PUT，form-token 模式为 POST
 	URL        string            // 上传目标 URL
 	Headers    map[string]string // put-url 模式需原样携带的已签名请求头；form-token 模式为空
-	FormFields map[string]string // form-token 模式需随表单携带的字段（含 token/key/元数据）；put-url 模式为空
+	FormFields map[string]string // form-token 模式需随表单携带的字段（七牛为 token/key/x-qn-meta-*，OSS 为 key/policy/OSSAccessKeyId/Signature，COS 为 key/policy/q-sign-* 系列）；put-url 模式为空
 	FileField  string            // form-token 模式的文件字段名（恒为 file）；put-url 模式为空
 	ExpiresAt  time.Time         // 签名/凭证到期时间，调用方应在到期前完成上传
 }

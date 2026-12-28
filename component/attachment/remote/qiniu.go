@@ -311,6 +311,11 @@ func (c *QiniuClient) Exists(ctx context.Context, remotePath string) (bool, erro
 //   - key:   目标对象键
 //   - x-qn-meta-xxx: 自定义元数据（Metadata 会自动补齐 x-qn-meta- 前缀）
 //
+// 显式 Mode 语义：仅实现 form-token（官方直传方式为表单上传与分片上传，无
+// PUT 整体直传的推荐路径）；显式传入 UploadModePutURL 视为「保持默认行为」
+// 的别名放行（与 PresignOptions.Mode 注释约定一致），传入其他未知模式返回
+// 包装 ErrOptionUnsupported 的错误，不做静默降级。
+//
 // 参数：
 //   - ctx context.Context: 上下文
 //   - remotePath string: 对象在空间中的路径（Key）
@@ -332,6 +337,11 @@ func (c *QiniuClient) GetUploadPlan(ctx context.Context, remotePath string, opts
 	case <-ctx.Done():
 		return nil, &Error{Op: "GetUploadPlan", Err: ctx.Err()}
 	default:
+	}
+
+	// 显式 Mode 校验：put-url 视为默认别名放行，未知模式报错（见函数头说明）
+	if opts != nil && opts.Mode != "" && opts.Mode != UploadModePutURL && opts.Mode != UploadModeFormToken {
+		return nil, &Error{Op: "GetUploadPlan", Err: fmt.Errorf("%w: 七牛云不支持上传模式 %q（仅实现 form-token）", ErrOptionUnsupported, opts.Mode)}
 	}
 
 	expires := defaultPresignExpires
