@@ -2048,6 +2048,13 @@ type Config struct {
 等价于旧写法 `"retention_period": 604800000000000`。经 `MapToStruct`（map→结构体）加载的
 链路同样支持字符串写法。
 
+**Marshal 侧对称输出**：`json.Marshal(Config)` 经 `Config.MarshalJSON` 将 4 个时长字段序列化为
+紧凑分解式字符串——逐级分解并省略零项（`"168h"` 而非 `"168h0m0s"`）、混合单位 `"12h32m"`、
+亚秒组合 `"1s500ms"`、零值 `"0s"`，不再是纳秒整数。
+该格式与 `time.ParseDuration` 严格互逆，Marshal→Unmarshal round-trip 无损（含零值与负值）。
+注意：下游若把导出的 JSON 喂给不支持字符串时长的外部解析器（旧版 jcbaseGo、其他语言），
+这 4 个字段将不可读。
+
 ### 主要接口
 
 #### Storage接口

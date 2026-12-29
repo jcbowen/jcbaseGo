@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -208,6 +209,95 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		}
 	}
 	return nil
+}
+
+// marshalDuration 将时长序列化为「紧凑分解式字符串」：按 h/m/s/ms/us/ns 逐级分解，
+// 只输出非零项并省略零尾——"12h32m"（而非 "12h0m0s"）、"168h"、"5s"、"1s500ms"；
+// 0 输出 "0s"。各级单位可跳跃（ParseDuration 允许，如 "1h2s"），与 time.ParseDuration 严格互逆。
+// 相比 Duration.String() 的固定分解式输出（"12h32m0s"），本格式省略零项更紧凑。
+// 函数名：marshalDuration
+// 参数：d time.Duration — 待格式化的时长
+// 返回值：string — 紧凑分解式表示，ParseDuration 可无损还原
+// 异常：不触发 panic（math.MinInt64 取负溢出场景回退 Duration.String()）
+// 使用示例：
+//
+//	marshalDuration(12*time.Hour + 32*time.Minute) // "12h32m"
+//	marshalDuration(168 * time.Hour)               // "168h"
+//	marshalDuration(time.Second + 500*time.Millisecond) // "1s500ms"
+func marshalDuration(d time.Duration) string {
+	if d == 0 {
+		return "0s"
+	}
+	ns := int64(d)
+	if ns < 0 {
+		inverse := -ns
+		if inverse < 0 {
+			// 取负溢出（仅 MinInt64），回退官方分解式格式（同样可逆）
+			return d.String()
+		}
+		ns = inverse
+	}
+
+	var b strings.Builder
+	if int64(d) < 0 {
+		b.WriteByte('-')
+	}
+	for _, unit := range []struct {
+		size int64
+		name string
+	}{
+		{int64(time.Hour), "h"},
+		{int64(time.Minute), "m"},
+		{int64(time.Second), "s"},
+		{int64(time.Millisecond), "ms"},
+		{int64(time.Microsecond), "us"},
+		{1, "ns"},
+	} {
+		if v := ns / unit.size; v > 0 {
+			b.WriteString(strconv.FormatInt(v, 10))
+			b.WriteString(unit.name)
+		}
+		ns %= unit.size
+	}
+	return b.String()
+}
+
+// MarshalJSON 与 UnmarshalJSON 对称：4 个时长字段输出人类可读字符串（如 "168h"），
+// 其余字段走标准序列化。
+//
+// 背景：time.Duration 默认序列化为纳秒整数（如 604800000000000），导出配置不可读；
+// UnmarshalJSON 已支持字符串写法，Marshal 侧对称输出即可完成可读的 round-trip。
+// 序列化用 marshalDuration 的紧凑格式（"168h" 而非 "168h0m0s"），与 ParseDuration 严格互逆。
+//
+// 实现要点：值接收者使 Config 与 *Config 都生效；嵌入 configAlias（无方法）避免递归，
+// 外层同名 string 字段层级更浅，序列化时覆盖别名中的 Duration 字段。
+// 函数名：Config.MarshalJSON
+// 参数：无
+// 返回值：
+//   - []byte — JSON 字节
+//   - error — 内部序列化失败时返回；成功为 nil
+//
+// 异常：不触发 panic
+// 使用示例：
+//
+//	b, err := json.Marshal(debugger.Config{RetentionPeriod: 168 * time.Hour})
+//	// b 中 retention_period 为 "168h"
+func (c Config) MarshalJSON() ([]byte, error) {
+	type configAlias Config
+	aux := struct {
+		configAlias
+		RetentionPeriod     string `json:"retention_period"`
+		CleanupInterval     string `json:"cleanup_interval"`
+		StatsCacheTTL       string `json:"stats_cache_ttl"`
+		SearchDefaultWindow string `json:"search_default_window"`
+	}{configAlias: configAlias(c)}
+
+	aux.RetentionPeriod = marshalDuration(c.RetentionPeriod)
+	aux.CleanupInterval = marshalDuration(c.CleanupInterval)
+	aux.StatsCacheTTL = marshalDuration(c.StatsCacheTTL)
+	aux.SearchDefaultWindow = marshalDuration(c.SearchDefaultWindow)
+
+	return json.Marshal(aux)
 }
 
 // Debugger 调试器主结构
