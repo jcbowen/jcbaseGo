@@ -1093,6 +1093,14 @@ type Cfg struct {
 
 **解析失败时静默跳过**，不报错、不修改字段（与整型 / 浮点 / `time.Duration` 的容错风格一致）。
 
+### time.Duration 字段与时长字符串写法
+
+`time.Duration` 字段在多条配置链路上均支持人类可读的时长字符串：
+
+- **`default` 标签**：`default:"300ms"`、`default:"168h"`，零值时填充
+- **`MapToStruct`（map → 结构体）**：map 中的字符串值（如 `"timeout": "300ms"`）经 `time.ParseDuration` 解析；数字值按纳秒解释（与 `time.Duration` 的 JSON 序列化口径一致）。解析失败静默跳过，与既有容错风格一致
+- **`ParseDurationRaw`**：供自定义 `UnmarshalJSON` 复用的解析函数——字符串走 `ParseDuration`、数字按纳秒、`null`/缺失返回「未配置」由调用方跳过赋值，非法值返回 error（`component/debugger` 的 `Config.UnmarshalJSON` 即基于它实现）
+
 ### 行为变更提示（升级需回归）
 
 相比旧实现，以下字段从「完全不处理」变为「会被填充并在必要时就地改写」，升级时需要回归确认：
@@ -1394,6 +1402,7 @@ func CheckAndSetDefault(config interface{}) error
 func CheckAndSetDefaultWithPreserveTag(config interface{}) error
 func StructToMap(obj interface{}) map[string]interface{}
 func MapToStruct(m map[string]interface{}, target interface{}) error
+func ParseDurationRaw(raw json.RawMessage) (time.Duration, bool, error)
 func CopyStruct(src, dst interface{}) error
 func StructMerge(dst, src interface{}) error
 func GetFieldNameByJSONTag(t reflect.Type, jsonTag string) string

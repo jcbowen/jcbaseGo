@@ -3,6 +3,7 @@ package debugger
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand"
@@ -37,7 +38,8 @@ type Config struct {
 	MaxBodySize     int64         `json:"max_body_size" default:"1024"`           // 最大请求/响应体大小（KB），默认1MB
 	RetentionPeriod time.Duration `json:"retention_period" default:"168h"`        // 日志保留期限，默认7天
 	// CleanupInterval 过期日志自动清理的执行间隔，默认24小时。
-	// 仅在调用方显式调用 StartPeriodicCleanup 时生效；<=0 归一化为默认值。
+	// New() 会自动启动周期清理（先立即执行一次，再按此间隔循环）；显式调用
+	// StartPeriodicCleanup 幂等复用同一协程；<=0 经 New 归一化为默认值。
 	CleanupInterval time.Duration `json:"cleanup_interval" default:"24h"`
 	Level           LogLevel      `json:"level" default:"3"` // 日志级别：LevelWarn
 	// MaxRecords 最大记录数量。0 表示不限制（默认），日志只按 RetentionPeriod 过期；
@@ -148,6 +150,64 @@ type Config struct {
 	MainLogMaxSize    int64  `json:"main_log_max_size" default:"100"`         // 日志文件最大大小（MB），按大小分割时有效
 	MainLogMaxBackups int    `json:"main_log_max_backups" default:"7"`        // 最大备份文件数量
 	MainLogCompress   bool   `json:"main_log_compress" default:"false"`       // 是否压缩备份日志
+}
+
+// UnmarshalJSON 为 Config 提供时长字段的宽容解析：支持人类可读字符串与旧版纳秒数字两种写法。
+//
+// 背景：time.Duration 经标准 json.Unmarshal 只接受纳秒整数（如 604800000000000），
+// 配置可读性差。本方法对 4 个时长字段（retention_period / cleanup_interval /
+// stats_cache_ttl / search_default_window）改走 helper.ParseDurationRaw：
+//   - 字符串："168h"、"300ms" 等 time.ParseDuration 可解析写法（推荐）
+//   - 数字：按纳秒解释，旧配置零迁移成本
+//   - null / 缺失：跳过赋值，交由 default 标签与 CheckAndSetDefault 兜底
+//
+// 其余字段走标准解析；解析到非法值（如 "abc"）返回错误，不做静默降级。
+// 函数名：Config.UnmarshalJSON
+// 参数：
+//   - data []byte — 待解码的 JSON 字节
+//
+// 返回值：
+//   - error — JSON 非法或时长值无法解析时返回；成功为 nil
+//
+// 异常：不触发 panic
+// 使用示例：
+//
+//	var cfg debugger.Config
+//	err := json.Unmarshal([]byte(`{"retention_period":"168h"}`), &cfg)
+func (c *Config) UnmarshalJSON(data []byte) error {
+	// configAlias 避免递归调用本方法；显式声明的 RawMessage 字段遮蔽别名中的同名字段，
+	// 由下方统一转交 ParseDurationRaw 处理
+	type configAlias Config
+	aux := struct {
+		*configAlias
+		RetentionPeriod     json.RawMessage `json:"retention_period"`
+		CleanupInterval     json.RawMessage `json:"cleanup_interval"`
+		StatsCacheTTL       json.RawMessage `json:"stats_cache_ttl"`
+		SearchDefaultWindow json.RawMessage `json:"search_default_window"`
+	}{configAlias: (*configAlias)(c)}
+
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+
+	for _, item := range []struct {
+		raw json.RawMessage
+		dst *time.Duration
+	}{
+		{aux.RetentionPeriod, &c.RetentionPeriod},
+		{aux.CleanupInterval, &c.CleanupInterval},
+		{aux.StatsCacheTTL, &c.StatsCacheTTL},
+		{aux.SearchDefaultWindow, &c.SearchDefaultWindow},
+	} {
+		d, ok, err := helper.ParseDurationRaw(item.raw)
+		if err != nil {
+			return fmt.Errorf("时长字段解析失败: %w", err)
+		}
+		if ok {
+			*item.dst = d
+		}
+	}
+	return nil
 }
 
 // Debugger 调试器主结构

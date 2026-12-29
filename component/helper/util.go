@@ -1,9 +1,11 @@
 package helper
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -522,6 +524,18 @@ func setFieldValue(field reflect.Value, value interface{}) bool {
 		return false
 	}
 
+	// time.Duration 字段接收字符串值：支持 "300ms"、"168h" 等时长写法（与 default 标签口径一致）。
+	// string 与整数类型互不 Convertible，不会与下方通用转换分支冲突；
+	// 解析失败返回 false，由调用方按「类型无法转换」容错处理
+	if field.Type() == reflect.TypeOf(time.Duration(0)) && fieldValue.Kind() == reflect.String {
+		d, err := time.ParseDuration(strings.TrimSpace(fieldValue.String()))
+		if err != nil {
+			return false
+		}
+		field.SetInt(int64(d))
+		return true
+	}
+
 	if fieldValue.Type().ConvertibleTo(field.Type()) {
 		convertedValue := fieldValue.Convert(field.Type())
 		field.Set(convertedValue)
@@ -543,6 +557,53 @@ func setFieldValue(field reflect.Value, value interface{}) bool {
 	}
 
 	return false
+}
+
+// ParseDurationRaw 将 JSON 原始值解析为 time.Duration，供自定义 UnmarshalJSON 复用。
+//
+// 支持三种输入：
+//   - 字符串："300ms"、"168h" 等 time.ParseDuration 可解析的人类可读写法
+//   - 数字：按纳秒解释（与 time.Duration 的 JSON 序列化口径一致，兼容旧配置）
+//   - null / 空：视为「未配置」，返回 exists=false，由默认值机制兜底
+//
+// 函数名：ParseDurationRaw
+// 参数：
+//   - raw json.RawMessage — JSON 字段原始字节；nil 或长度为 0 视为未配置
+//
+// 返回值：
+//   - time.Duration — 解析出的时长；exists=false 时无意义
+//   - bool — 是否存在有效配置值（false 表示 null/缺失，调用方应跳过赋值）
+//   - error — 类型不受支持或字符串/数字无法解析时返回错误；未配置时为 nil
+//
+// 异常：不触发 panic
+// 使用示例：
+//
+//	d, ok, err := helper.ParseDurationRaw(aux.RetentionPeriod)
+//	if err != nil { return err }
+//	if ok { cfg.RetentionPeriod = d }
+func ParseDurationRaw(raw json.RawMessage) (time.Duration, bool, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false, nil
+	}
+
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0, false, err
+		}
+		d, err := time.ParseDuration(strings.TrimSpace(s))
+		if err != nil {
+			return 0, false, err
+		}
+		return d, true, nil
+	}
+
+	var n int64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, false, err
+	}
+	return time.Duration(n), true, nil
 }
 
 // CopyStruct 复制源结构体（src）的字段到目标结构体（dst）。
@@ -885,12 +946,12 @@ func ParseChineseIDCard(idCard string) (gender string, age int, birthDay string,
 	return gender, age, birthDay, regionCode, sequenceCode, nil
 }
 
-// Base64Encode base64加密
+// Base64Encode 标准Base64编码
 func Base64Encode(str string) string {
 	return base64.StdEncoding.EncodeToString([]byte(str))
 }
 
-// Base64Decode base64解密
+// Base64Decode 标准Base64解码
 func Base64Decode(str string) (string, error) {
 	data, err := base64.StdEncoding.DecodeString(str)
 	if err != nil {

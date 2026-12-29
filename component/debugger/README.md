@@ -2028,6 +2028,26 @@ type Config struct {
 }
 ```
 
+#### 时长字段的配置写法
+
+4 个时长字段 `retention_period` / `cleanup_interval` / `stats_cache_ttl` / `search_default_window`
+在 JSON 配置中支持两种写法（经 `Config.UnmarshalJSON` 统一解析）：
+
+- **字符串（推荐）**：`"168h"`、`"300ms"` 等 `time.ParseDuration` 可解析写法，可读性好
+- **数字**：按纳秒解释（与 `time.Duration` 的 JSON 序列化口径一致），旧配置零迁移成本
+- `null` 或缺失：跳过赋值，交由 `default` 标签与 `CheckAndSetDefault` 兜底为默认值
+- 解析到非法值（如 `"abc"`）返回错误，不做静默降级
+
+```json
+{
+    "retention_period": "168h",
+    "cleanup_interval": "24h"
+}
+```
+
+等价于旧写法 `"retention_period": 604800000000000`。经 `MapToStruct`（map→结构体）加载的
+链路同样支持字符串写法。
+
 ### 主要接口
 
 #### Storage接口
