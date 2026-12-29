@@ -75,27 +75,27 @@ const sizeCheckEveryWrites = 256
 // LogEntryModel 数据库模型结构
 // 对应数据库中的日志条目表，支持HTTP记录和进程记录
 type LogEntryModel struct {
-	ID          string    `gorm:"column:id;type:VARCHAR(64);primaryKey" json:"id"`
+	ID string `gorm:"column:id;type:VARCHAR(64);primaryKey" json:"id"`
 	// Timestamp 时间列：单独索引支撑列表倒序与时间窗过滤，并作为 (record_type, timestamp)
 	// 复合索引的第二列，让「按类型 + 时间」的列表查询直接走复合索引
-	Timestamp   time.Time `gorm:"column:timestamp;type:DATETIME;index;index:idx_debug_logs_record_ts,priority:2" json:"timestamp"`
+	Timestamp time.Time `gorm:"column:timestamp;type:DATETIME;index;index:idx_debug_logs_record_ts,priority:2" json:"timestamp"`
 	// Method 方法列：单列区分度极低（基本只有 GET/POST 几个值），索引已移除以降低每次插入的索引维护成本
-	Method      string    `gorm:"column:method;type:VARCHAR(10)" json:"method"`
-	URL         string    `gorm:"column:url;type:TEXT" json:"url"`
-	StatusCode  int       `gorm:"column:status_code;type:INT;index" json:"status_code"`
-	Duration    int64     `gorm:"column:duration;type:BIGINT" json:"duration"` // 存储纳秒数
-	ClientIP    string    `gorm:"column:client_ip;type:VARCHAR(45)" json:"client_ip"`
-	UserAgent   string    `gorm:"column:user_agent;type:TEXT" json:"user_agent"`
-	Host        string    `gorm:"column:host;type:VARCHAR(255);index" json:"host"`
-	RequestID   string    `gorm:"column:request_id;type:VARCHAR(64);index" json:"request_id"`
-	ServiceName string    `gorm:"column:service_name;type:VARCHAR(100);index" json:"service_name"` // 服务标识（多服务共享表时区分日志来源）
+	Method      string `gorm:"column:method;type:VARCHAR(10)" json:"method"`
+	URL         string `gorm:"column:url;type:TEXT" json:"url"`
+	StatusCode  int    `gorm:"column:status_code;type:INT;index" json:"status_code"`
+	Duration    int64  `gorm:"column:duration;type:BIGINT" json:"duration"` // 存储纳秒数
+	ClientIP    string `gorm:"column:client_ip;type:VARCHAR(45)" json:"client_ip"`
+	UserAgent   string `gorm:"column:user_agent;type:TEXT" json:"user_agent"`
+	Host        string `gorm:"column:host;type:VARCHAR(255);index" json:"host"`
+	RequestID   string `gorm:"column:request_id;type:VARCHAR(64);index" json:"request_id"`
+	ServiceName string `gorm:"column:service_name;type:VARCHAR(100);index" json:"service_name"` // 服务标识（多服务共享表时区分日志来源）
 
 	// 记录类型和进程相关字段
 	// RecordType 记录类型：http/process，与 Timestamp 组成复合索引（列表按类型 + 时间倒序的主力查询路径）
 	RecordType  string `gorm:"column:record_type;type:VARCHAR(20);index:idx_debug_logs_record_ts,priority:1" json:"record_type"`
-	ProcessID   string `gorm:"column:process_id;type:VARCHAR(64);index" json:"process_id"`   // 进程唯一标识
-	ProcessName string `gorm:"column:process_name;type:VARCHAR(255)" json:"process_name"`    // 进程名称
-	ProcessType string `gorm:"column:process_type;type:VARCHAR(50)" json:"process_type"`     // 进程类型
+	ProcessID   string `gorm:"column:process_id;type:VARCHAR(64);index" json:"process_id"` // 进程唯一标识
+	ProcessName string `gorm:"column:process_name;type:VARCHAR(255)" json:"process_name"`  // 进程名称
+	ProcessType string `gorm:"column:process_type;type:VARCHAR(50)" json:"process_type"`   // 进程类型
 	// EndTime 进程结束时间：指针语义（nil 落库 NULL）——HTTP 条目无结束时间，进程进行中同样为 NULL；
 	// 非指针 time.Time 的 Go 零值会写出 '0000-00-00'，被 MySQL 8 严格模式（NO_ZERO_DATE）拒绝（Error 1292）
 	EndTime *time.Time `gorm:"column:end_time;type:DATETIME" json:"end_time,omitempty"`
@@ -1007,12 +1007,12 @@ func (ds *DatabaseStorage) GetStats() (map[string]interface{}, error) {
 
 	// 统一字段名，移除重复的total_entries字段
 	stats := map[string]interface{}{
-		"total_requests": total,                                  // 总请求数
-		"storage_size":   formatStorageSize(estimatedSize),       // 存储大小（按列求和）
-		"used_bytes":     estimatedSize,                          // 原始字节数
-		"max_size":       ds.maxSize,                             // 最大存储条目数
-		"storage_type":   "database",                             // 存储类型
-		"table_name":     ds.tableName,                           // 数据表名
+		"total_requests": total,                            // 总请求数
+		"storage_size":   formatStorageSize(estimatedSize), // 存储大小（按列求和）
+		"used_bytes":     estimatedSize,                    // 原始字节数
+		"max_size":       ds.maxSize,                       // 最大存储条目数
+		"storage_type":   "database",                       // 存储类型
+		"table_name":     ds.tableName,                     // 数据表名
 	}
 
 	// 添加错误统计信息

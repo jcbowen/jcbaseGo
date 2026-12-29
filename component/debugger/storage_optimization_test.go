@@ -34,14 +34,14 @@ func newOptTestDB(t *testing.T) *gorm.DB {
 // newOptEntry 构造带正文的测试条目
 func newOptEntry(id string, ts time.Time, body string) *LogEntry {
 	return &LogEntry{
-		ID:         id,
-		Timestamp:  ts,
-		Method:     "GET",
-		URL:        "/api/opt-test/" + id,
-		StatusCode: 200,
-		Duration:   10 * time.Millisecond,
-		ClientIP:   "127.0.0.1",
-		RecordType: "http",
+		ID:           id,
+		Timestamp:    ts,
+		Method:       "GET",
+		URL:          "/api/opt-test/" + id,
+		StatusCode:   200,
+		Duration:     10 * time.Millisecond,
+		ClientIP:     "127.0.0.1",
+		RecordType:   "http",
 		RequestBody:  body,
 		ResponseBody: `{"ok":true}`,
 	}

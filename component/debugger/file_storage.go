@@ -81,8 +81,8 @@ type fileIndexEntry struct {
 	Status      string `json:"status,omitempty"`
 	Error       string `json:"error,omitempty"`
 
-	StatusCode  int   `json:"status_code,omitempty"`
-	Duration    int64 `json:"duration,omitempty"` // 纳秒
+	StatusCode   int   `json:"status_code,omitempty"`
+	Duration     int64 `json:"duration,omitempty"` // 纳秒
 	StorageBytes int64 `json:"storage_bytes,omitempty"`
 
 	HasError        bool `json:"has_error,omitempty"`
@@ -751,28 +751,28 @@ func indexSortedDesc(entries []*fileIndexEntry) bool {
 // StorageSize 由保存时统计的 StorageBytes 格式化而来
 func entryFromIndex(e *fileIndexEntry) *LogEntry {
 	return &LogEntry{
-		ID:          e.ID,
-		Timestamp:   e.Timestamp,
-		Method:      e.Method,
-		URL:         e.URL,
-		StatusCode:  e.StatusCode,
-		Duration:    time.Duration(e.Duration),
-		ClientIP:    e.ClientIP,
-		UserAgent:   e.UserAgent,
-		Host:        e.Host,
-		RequestID:   e.RequestID,
-		ServiceName: e.ServiceName,
-		RecordType:  e.RecordType,
-		ProcessID:   e.ProcessID,
-		ProcessName: e.ProcessName,
-		Status:      e.Status,
-		Error:       e.Error,
+		ID:           e.ID,
+		Timestamp:    e.Timestamp,
+		Method:       e.Method,
+		URL:          e.URL,
+		StatusCode:   e.StatusCode,
+		Duration:     time.Duration(e.Duration),
+		ClientIP:     e.ClientIP,
+		UserAgent:    e.UserAgent,
+		Host:         e.Host,
+		RequestID:    e.RequestID,
+		ServiceName:  e.ServiceName,
+		RecordType:   e.RecordType,
+		ProcessID:    e.ProcessID,
+		ProcessName:  e.ProcessName,
+		Status:       e.Status,
+		Error:        e.Error,
 		StorageBytes: e.StorageBytes,
 		StorageSize:  formatStorageSize(e.StorageBytes),
 
-		HasError:   e.HasError,
-		ErrorCount: e.ErrorCount,
-		WarnCount:  e.WarnCount,
+		HasError:            e.HasError,
+		ErrorCount:          e.ErrorCount,
+		WarnCount:           e.WarnCount,
 		IsStreamingResponse: e.IsStreaming,
 		StreamingChunks:     e.StreamingChunks,
 	}

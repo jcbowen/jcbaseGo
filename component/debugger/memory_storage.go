@@ -20,14 +20,14 @@ import (
 // 统计口径（总数、字节量、错误数、耗时、流式指标）在 Save 路径增量维护，
 // GetStats 为 O(1)，不再每次遍历全部条目做 json.Marshal
 type MemoryStorage struct {
-	buf   []*LogEntry    // 环形缓冲区（动态扩容）
-	index map[string]int // ID到缓冲区下标的映射
-	mutex sync.RWMutex   // 读写锁
-	maxSize int          // 最大存储条目数（0表示无限制）
-	head    int          // 最旧条目在缓冲区中的位置
-	count   int          // 当前存储的条目数量
-	memoryBudget int64  // 内存预算（字节），0表示无限制
-	sorted  bool         // 缓冲区是否按时间升序（保存乱序时置 false，查询时物理重排自愈）
+	buf          []*LogEntry    // 环形缓冲区（动态扩容）
+	index        map[string]int // ID到缓冲区下标的映射
+	mutex        sync.RWMutex   // 读写锁
+	maxSize      int            // 最大存储条目数（0表示无限制）
+	head         int            // 最旧条目在缓冲区中的位置
+	count        int            // 当前存储的条目数量
+	memoryBudget int64          // 内存预算（字节），0表示无限制
+	sorted       bool           // 缓冲区是否按时间升序（保存乱序时置 false，查询时物理重排自愈）
 
 	// 增量统计：Save 路径维护，GetStats 直接读取
 	usedBytes       int64
@@ -52,8 +52,8 @@ func NewMemoryStorage(maxSize ...int) (*MemoryStorage, error) {
 	}
 
 	return &MemoryStorage{
-		buf:   make([]*LogEntry, initialCap),
-		index: make(map[string]int),
+		buf:     make([]*LogEntry, initialCap),
+		index:   make(map[string]int),
 		maxSize: size,
 		head:    0,
 		count:   0,
@@ -280,7 +280,7 @@ func (ms *MemoryStorage) eachReverseLocked(fn func(entry *LogEntry) bool) {
 		return
 	}
 	for k := 0; k < ms.count; k++ {
-		pos := ((ms.head + ms.count - 1 - k) % n + n) % n
+		pos := ((ms.head+ms.count-1-k)%n + n) % n
 		entry := ms.buf[pos]
 		if entry == nil {
 			continue

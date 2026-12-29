@@ -39,7 +39,7 @@ type Config struct {
 	// CleanupInterval 过期日志自动清理的执行间隔，默认24小时。
 	// 仅在调用方显式调用 StartPeriodicCleanup 时生效；<=0 归一化为默认值。
 	CleanupInterval time.Duration `json:"cleanup_interval" default:"24h"`
-	Level LogLevel `json:"level" default:"3"` // 日志级别：LevelWarn
+	Level           LogLevel      `json:"level" default:"3"` // 日志级别：LevelWarn
 	// MaxRecords 最大记录数量。0 表示不限制（默认），日志只按 RetentionPeriod 过期；
 	// >0 时按条数硬裁剪（与时间保留叠加，先到者生效），语义为「正常请求的保留上限」。
 	// 忙天被挤掉日志的根源就是把它设成了较小的正值，生产环境建议保持 0
