@@ -62,7 +62,7 @@ func TestDebuggerDetailed(t *testing.T) {
 
 		// 等待日志被记录
 		fmt.Println("等待日志记录...")
-		time.Sleep(200 * time.Millisecond)
+		waitForEntries(t, storage, 1, 2*time.Second)
 
 		// 检查存储中是否有日志记录
 		fmt.Println("检查存储中的日志记录...")
@@ -102,8 +102,8 @@ func TestDebuggerDetailed(t *testing.T) {
 			// 执行请求
 			router.ServeHTTP(w2, req2)
 
-			// 再次检查存储
-			time.Sleep(200 * time.Millisecond)
+			// 再次检查存储（轮询等待，替代固定 Sleep 的确定性模式）
+			waitForEntries(t, storage, 1, 2*time.Second)
 			_, total2, _ := storage.FindAll(1, 10, nil)
 			fmt.Printf("第二次存储查询结果: total=%d\n", total2)
 

@@ -395,8 +395,9 @@ type LogEntry struct {
 	MaxStreamingChunks  int    `json:"max_streaming_chunks,omitempty"`  // 流式响应最大分块数量限制
 	StreamingData       string `json:"streaming_data,omitempty"`        // 流式响应数据摘要（格式化显示）
 
-	// 存储大小（计算字段，不持久化到存储）
-	StorageSize string `json:"storage_size,omitempty"` // 存储大小（格式化显示）
+	// 存储大小（保存时计算；列表页据此展示，无需加载正文后再重算）
+	StorageBytes int64  `json:"storage_bytes,omitempty"` // 条目字节数（保存时统计）
+	StorageSize  string `json:"storage_size,omitempty"`  // 存储大小（格式化显示）
 }
 
 // JSONString 返回日志条目的JSON字符串表示
@@ -475,6 +476,13 @@ func (e *LogEntry) ComputeHasError() bool {
 // 计算内容包括：基本字段、请求体、响应体、请求头、响应头、查询参数、会话数据等
 // 与总存储计算逻辑保持一致
 func (e *LogEntry) CalculateStorageSize() string {
+	return formatStorageSize(e.storageBytes())
+}
+
+// storageBytes 计算日志条目的字节数（CalculateStorageSize 的数值口径）
+// 返回值：条目近似占用字节数
+// 异常：不触发 panic
+func (e *LogEntry) storageBytes() int64 {
 	totalSize := 0
 
 	// 计算基本字段大小（与总存储计算保持一致）
@@ -521,14 +529,25 @@ func (e *LogEntry) CalculateStorageSize() string {
 		}
 	}
 
-	// 计算流式响应元数据大小（新增）
+	// 计算流式响应元数据大小
 	totalSize += len(e.StreamingData)
 	if e.IsStreamingResponse {
 		// 流式响应相关的布尔值和整数字段占用固定大小
 		totalSize += 32 // 布尔值和整数的大致存储大小
 	}
 
-	// 格式化显示
+	return int64(totalSize)
+}
+
+// formatStorageSize 把字节数格式化为人类可读的存储大小（B/KB/MB）
+// 参数：
+//   - totalSize: 字节数
+//
+// 返回值：
+//   - string: 形如 "128 B"、"1.50 KB"、"2.30 MB" 的格式化结果
+//
+// 异常：不触发 panic
+func formatStorageSize(totalSize int64) string {
 	if totalSize < 1024 {
 		return fmt.Sprintf("%d B", totalSize)
 	} else if totalSize < 1024*1024 {

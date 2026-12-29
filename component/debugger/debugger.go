@@ -39,8 +39,32 @@ type Config struct {
 	// CleanupInterval 过期日志自动清理的执行间隔，默认24小时。
 	// 仅在调用方显式调用 StartPeriodicCleanup 时生效；<=0 归一化为默认值。
 	CleanupInterval time.Duration `json:"cleanup_interval" default:"24h"`
-	Level           LogLevel      `json:"level" default:"3"`         // 日志级别：LevelWarn
-	MaxRecords      int           `json:"max_records" default:"150"` // 最大记录数量，默认150条
+	Level LogLevel `json:"level" default:"3"` // 日志级别：LevelWarn
+	// MaxRecords 最大记录数量。0 表示不限制（默认），日志只按 RetentionPeriod 过期；
+	// >0 时按条数硬裁剪（与时间保留叠加，先到者生效），语义为「正常请求的保留上限」。
+	// 忙天被挤掉日志的根源就是把它设成了较小的正值，生产环境建议保持 0
+	MaxRecords int `json:"max_records" default:"0"`
+
+	// StatsCacheTTL 统计信息（GetStats/GetMethods/GetStatusCodes）的缓存时长，
+	// 默认 5 秒：列表页与统计接口在此窗口内复用同一份统计，不再逐次重算；
+	// <0 表示关闭缓存（每次直查），0 经 New 归一化为默认值（与 CleanupInterval 口径一致）
+	StatsCacheTTL time.Duration `json:"stats_cache_ttl" default:"5s"`
+	// SearchDefaultWindow 关键词搜索的默认时间窗，默认 24 小时：搜索未显式传 start_time/end_time 时
+	// 自动限定最近该时段，避免正文关键词搜索随日志总量线性变慢；
+	// <0 表示不限定，0 经 New 归一化为默认值（与 CleanupInterval 口径一致）
+	SearchDefaultWindow time.Duration `json:"search_default_window" default:"24h"`
+
+	// MaxDiskSizeMB 文件存储的磁盘总量上限（MB），0 表示不限制（默认）。
+	// 超出时按段删除最旧的日志文件，作为 RetentionPeriod 之外的兜底
+	MaxDiskSizeMB int64 `json:"max_disk_size_mb" default:"0"`
+	// SegmentMaxSizeMB 文件存储单个分段文件的大小上限（MB），默认 64MB
+	SegmentMaxSizeMB int64 `json:"segment_max_size_mb" default:"64"`
+	// MaxMemoryMB 内存存储的内存预算（MB），0 表示不限制（默认，仅受 max_records 条数约束）。
+	// 超出预算时按时间淘汰最旧记录，与 max_records 条数上限取并集生效
+	MaxMemoryMB int64 `json:"max_memory_mb" default:"0"`
+	// SyncWrite 数据库存储关闭异步批量写入（默认异步：按 100 条或 500ms 批量 upsert，
+	// 请求线程不再等待 INSERT）。要求每条保存立即可查时置 true
+	SyncWrite bool `json:"sync_write" default:"false"`
 	// EnableCallerInfo 是否启用调用位置信息（关闭可提高高并发场景下的性能）。
 	// 与 AutoSkipStatic 同理使用 *bool 三态：nil（JSON 未配置）默认开启，显式 false 生效关闭，
 	// 避免 bool + default:"true" 的默认值机制把显式设置的 false 强制改回 true 导致开关失效
@@ -146,6 +170,12 @@ type Debugger struct {
 	cleanupRunning bool
 	cleanupStop    func()
 
+	// 统计缓存：列表页与统计接口在 StatsCacheTTL 窗口内复用同一份统计，
+	// 避免每次请求都对存储做全量聚合（数据库存储尤其昂贵）
+	statsMu        sync.Mutex
+	statsCache     *cachedStats
+	lastStatsFetch time.Time
+
 	// 凭据掩码键集合（小写归一化）：New 中一次性构建，避免每请求重复分配
 	maskSetsOnce  sync.Once
 	maskHeaderSet map[string]struct{}
@@ -224,12 +254,33 @@ func New(config *Config) (*Debugger, error) {
 	// 消费方仍可通过 (*DatabaseStorage).SetLogger 覆盖
 	if dbStore, ok := d.storage.(*DatabaseStorage); ok {
 		dbStore.SetLogger(d.logger)
+		// 异步批量写入默认开启（100 条或 500ms 批量 upsert），SyncWrite=true 显式关闭；
+		// 兜底：批量期间保存的记录对 FindByID 可见（pending 队列直查），进程记录补全语义不受影响
+		if !d.config.SyncWrite {
+			dbStore.EnableAsync()
+		}
+	}
+
+	// 文件存储器：注入磁盘总量与分段大小上限（构造函数签名保持向后兼容，上限经 New 统一下发）
+	if fileStore, ok := d.storage.(*FileStorage); ok {
+		fileStore.SetLimits(d.config.MaxDiskSizeMB*1024*1024, d.config.SegmentMaxSizeMB*1024*1024)
+		fileStore.SetLogger(d.logger)
+	}
+
+	// 内存存储器：注入内存预算（超出预算按时间淘汰最旧记录，与 max_records 条数上限取并集）
+	if memStore, ok := d.storage.(*MemoryStorage); ok {
+		memStore.SetMemoryBudget(d.config.MaxMemoryMB * 1024 * 1024)
 	}
 
 	// 初始化主进程日志记录器
 	if d.config.EnableMainLogger {
 		d.mainLogger = NewMainLogger(d)
 	}
+
+	// 自动启动过期清理：max_records 默认为 0 后，按时间保留（RetentionPeriod）成为唯一的
+	// 常规裁剪机制，不再依赖调用方记得显式调用 StartPeriodicCleanup；方法本身幂等，
+	// 调用方再次调用只会复用同一协程
+	d.StartPeriodicCleanup()
 
 	return d, nil
 }
@@ -322,6 +373,93 @@ func (d *Debugger) cleanupOnce(retention time.Duration) {
 		d.logger.Error("debugger 过期日志清理失败: " + err.Error())
 		return
 	}
+}
+
+// Close 关闭调试器：停止周期清理，并冲刷/关闭底层存储
+// 文件存储会把缓冲日志落盘（正常退出前不调用最多丢 fileFlushEveryWrites-1 条），
+// 数据库存储会冲刷异步写入队列后才返回；未启动过周期清理时跳过对应步骤，多次调用安全
+//
+// 返回值：
+//   - error: 底层存储关闭失败原因
+//
+// 异常：不触发 panic
+// 使用示例：
+//
+//	defer dbg.Close()
+func (d *Debugger) Close() error {
+	d.cleanupMu.Lock()
+	stop := d.cleanupStop
+	d.cleanupMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	return d.storage.Close()
+}
+
+// cachedStats 一次统计窗口内复用的聚合结果（存储统计 + 方法/状态码分布）
+type cachedStats struct {
+	stats       map[string]interface{}
+	methods     map[string]int
+	statusCodes map[int]int
+}
+
+// CachedStats 返回带缓存的统计信息
+// StatsCacheTTL > 0 时在缓存窗口内直接复用上次结果（indexHandler 每次渲染都会调 GetStats，
+// 数据库存储下每次都是 6+ 条聚合查询，是列表页变慢的主因之一）；<0 时每次直查存储。
+// 注意：经 New 构造的实例 0 已归一化为默认 5s，只有负值可到达「关闭缓存」分支
+//
+// 返回值：
+//   - stats: 存储统计信息（对应 Storage.GetStats）
+//   - methods: HTTP方法分布（对应 Storage.GetMethods，失败时为 nil）
+//   - statusCodes: 状态码分布（对应 Storage.GetStatusCodes，失败时为 nil）
+//
+// 命中与 miss 两条路径均返回缓存数据的副本，调用方修改返回值不会污染缓存
+//
+// 异常：不触发 panic；单次统计失败返回空 map 而非错误，与原控制器忽略统计错误的口径一致
+// 使用示例：
+//
+//	stats, methods, statusCodes := dbg.CachedStats()
+func (d *Debugger) CachedStats() (map[string]interface{}, map[string]int, map[int]int) {
+	ttl := d.config.StatsCacheTTL
+
+	d.statsMu.Lock()
+	defer d.statsMu.Unlock()
+
+	if ttl > 0 && d.statsCache != nil && time.Since(d.lastStatsFetch) < ttl {
+		return copyStatsMaps(d.statsCache)
+	}
+
+	stats, _ := d.storage.GetStats()
+	if stats == nil {
+		stats = map[string]interface{}{}
+	}
+	methods, _ := d.storage.GetMethods()
+	statusCodes, _ := d.storage.GetStatusCodes()
+
+	d.statsCache = &cachedStats{stats: stats, methods: methods, statusCodes: statusCodes}
+	d.lastStatsFetch = time.Now()
+
+	// miss 路径同样返回副本：刚存入缓存的 map 若原样返回，
+	// 调用方在 TTL 窗口开始时修改会污染整个缓存窗口
+	return copyStatsMaps(d.statsCache)
+}
+
+// copyStatsMaps 克隆缓存的统计结果（statsMu 持锁内调用）：
+// 返回副本避免调用方修改共享 map 污染缓存窗口内的后续读取
+func copyStatsMaps(c *cachedStats) (map[string]interface{}, map[string]int, map[int]int) {
+	stats := make(map[string]interface{}, len(c.stats))
+	for k, v := range c.stats {
+		stats[k] = v
+	}
+	methods := make(map[string]int, len(c.methods))
+	for k, v := range c.methods {
+		methods[k] = v
+	}
+	codes := make(map[int]int, len(c.statusCodes))
+	for k, v := range c.statusCodes {
+		codes[k] = v
+	}
+	return stats, methods, codes
 }
 
 // Middleware 创建Gin中间件
@@ -844,9 +982,14 @@ func (d *Debugger) recordLoggerLogs(entry *LogEntry, c *gin.Context) {
 }
 
 // saveLogEntry 保存日志条目
-// 保存前统计派生严重度字段，确保列表中可直观识别含error日志的记录
+// 保存前统计派生严重度字段，确保列表中可直观识别含error日志的记录；
+// 同时计算条目字节量（StorageBytes）：文件/数据库存储把它随条目持久化，
+// 列表页据此直接展示存储大小，无需为了算大小而加载请求/响应正文
 func (d *Debugger) saveLogEntry(entry *LogEntry) {
 	entry.UpdateSeverity()
+	if entry.StorageBytes == 0 {
+		entry.StorageBytes = entry.storageBytes()
+	}
 	if err := d.storage.Save(entry); err != nil {
 		// 记录保存错误，但不影响正常请求处理
 		fmt.Printf("保存调试日志失败: %v\n", err)
@@ -1453,13 +1596,10 @@ func min(a, b int) int {
 	return b
 }
 
-// isMultipartFormData 检查是否为multipart/form-data文件上传请求
 // isMultipartFormData 检查请求是否为multipart/form-data类型
+// 热路径函数：仅做字符串包含判断，不做任何输出
 func isMultipartFormData(c *gin.Context) bool {
-	contentType := c.Request.Header.Get("Content-Type")
-	isMultipart := strings.Contains(contentType, "multipart/form-data")
-	fmt.Printf("[DEBUG isMultipartFormData] Content-Type: %s, isMultipart: %v\n", contentType, isMultipart)
-	return isMultipart
+	return strings.Contains(c.Request.Header.Get("Content-Type"), "multipart/form-data")
 }
 
 // extractBoundary 从Content-Type头中提取boundary参数
@@ -1865,9 +2005,10 @@ func NewSimpleDebugger() (*Debugger, error) {
 }
 
 // NewProductionDebugger 创建生产环境调试器实例
-// 使用文件存储，适合生产环境
+// 使用文件存储，适合生产环境；条数上限保持 0（不按条数裁剪，只按时间与磁盘预算过期）——
+// 条数裁剪是忙天丢日志的根源，生产不推荐开启
 func NewProductionDebugger(storagePath string) (*Debugger, error) {
-	return NewWithFileStorage(storagePath, 1000)
+	return NewWithFileStorage(storagePath, 0)
 }
 
 // ==================== 进程级Debugger支持 ====================

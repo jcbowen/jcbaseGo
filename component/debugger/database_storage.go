@@ -3,8 +3,10 @@ package debugger
 import (
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +16,12 @@ import (
 
 // DatabaseStorage 数据库存储器实现
 // 使用GORM将调试日志保存到数据库中
+//
+// 写入路径：默认同步 upsert（NewDatabaseStorage 直连场景，行为与旧版一致）；
+// 经 Debugger.New 构造时默认开启异步批量写入（EnableAsync）——
+// 请求线程只入队，后台协程按 100 条或 500ms 批量 upsert，
+// 显著降低高频请求下的单条 INSERT 压力；批量窗口内的条目对 FindByID 可见（pending 兜底），
+// Close 时冲刷完队列才返回。
 type DatabaseStorage struct {
 	db        *gorm.DB // 数据库连接
 	tableName string   // 数据表名
@@ -27,6 +35,37 @@ type DatabaseStorage struct {
 	// 经 Debugger.New 创建时自动注入实例 logger；独立创建时可通过 SetLogger 设置，
 	// 未设置时退回标准输出。应在并发写入开始前设置完毕
 	logger LoggerInterface
+
+	// 异步批量写入状态（EnableAsync 后启用；应在并发写入开始前配置完毕）
+	async      bool
+	queue      chan *LogEntry
+	pending    map[string]*LogEntry // 批量窗口内已接收未落库的条目副本（ID -> 条目，FindByID 直查兜底）
+	pendingMu  sync.Mutex
+	flushReq   chan chan struct{} // 冲刷请求：读路径需要读己之写时等待队列清空
+	flushMu    sync.Mutex         // 串行化并发 Flush 调用
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	workerDone chan struct{}
+}
+
+// dbWriteQueueSize 异步写入队列容量：队列满时退回同步落库，保证不丢日志
+const dbWriteQueueSize = 4096
+
+// dbWriteBatchSize 批量 upsert 的单批条数
+const dbWriteBatchSize = 100
+
+// dbWriteFlushInterval 批量冲刷的时间间隔
+const dbWriteFlushInterval = 500 * time.Millisecond
+
+// listColumns 列表/搜索查询的列投影：排除请求/响应正文、会话数据、Logger日志等大字段。
+// 列表页只展示元数据（列表模板不使用正文），排除大字段后单页查询不再搬运 MB 级 LONGTEXT
+var listColumns = []string{
+	"id", "timestamp", "method", "url", "status_code", "duration",
+	"client_ip", "user_agent", "host", "request_id", "service_name",
+	"record_type", "process_id", "process_name", "process_type", "end_time", "status",
+	"error", "is_streaming_response", "streaming_chunks", "streaming_chunk_size",
+	"max_streaming_chunks", "streaming_data", "has_error", "error_count", "warn_count",
+	"storage_size", "url_hash",
 }
 
 // sizeCheckEveryWrites 上限裁剪的检查频率：每写入这么多条才做一次总数统计并裁剪超额记录。
@@ -37,8 +76,11 @@ const sizeCheckEveryWrites = 256
 // 对应数据库中的日志条目表，支持HTTP记录和进程记录
 type LogEntryModel struct {
 	ID          string    `gorm:"column:id;type:VARCHAR(64);primaryKey" json:"id"`
-	Timestamp   time.Time `gorm:"column:timestamp;type:DATETIME;index" json:"timestamp"`
-	Method      string    `gorm:"column:method;type:VARCHAR(10);index" json:"method"`
+	// Timestamp 时间列：单独索引支撑列表倒序与时间窗过滤，并作为 (record_type, timestamp)
+	// 复合索引的第二列，让「按类型 + 时间」的列表查询直接走复合索引
+	Timestamp   time.Time `gorm:"column:timestamp;type:DATETIME;index;index:idx_debug_logs_record_ts,priority:2" json:"timestamp"`
+	// Method 方法列：单列区分度极低（基本只有 GET/POST 几个值），索引已移除以降低每次插入的索引维护成本
+	Method      string    `gorm:"column:method;type:VARCHAR(10)" json:"method"`
 	URL         string    `gorm:"column:url;type:TEXT" json:"url"`
 	StatusCode  int       `gorm:"column:status_code;type:INT;index" json:"status_code"`
 	Duration    int64     `gorm:"column:duration;type:BIGINT" json:"duration"` // 存储纳秒数
@@ -49,7 +91,8 @@ type LogEntryModel struct {
 	ServiceName string    `gorm:"column:service_name;type:VARCHAR(100);index" json:"service_name"` // 服务标识（多服务共享表时区分日志来源）
 
 	// 记录类型和进程相关字段
-	RecordType  string `gorm:"column:record_type;type:VARCHAR(20);index" json:"record_type"` // 记录类型：http/process
+	// RecordType 记录类型：http/process，与 Timestamp 组成复合索引（列表按类型 + 时间倒序的主力查询路径）
+	RecordType  string `gorm:"column:record_type;type:VARCHAR(20);index:idx_debug_logs_record_ts,priority:1" json:"record_type"`
 	ProcessID   string `gorm:"column:process_id;type:VARCHAR(64);index" json:"process_id"`   // 进程唯一标识
 	ProcessName string `gorm:"column:process_name;type:VARCHAR(255)" json:"process_name"`    // 进程名称
 	ProcessType string `gorm:"column:process_type;type:VARCHAR(50)" json:"process_type"`     // 进程类型
@@ -68,14 +111,16 @@ type LogEntryModel struct {
 	Error           string `gorm:"column:error;type:TEXT" json:"error"`
 
 	// 索引字段
-	URLHash string `gorm:"column:url_hash;type:VARCHAR(32);index" json:"url_hash"` // URL的MD5哈希，用于快速搜索
+	// URLHash URL的哈希列：保留列以兼容历史数据，但没有任何查询使用它，索引已移除
+	URLHash string `gorm:"column:url_hash;type:VARCHAR(32)" json:"url_hash"`
 
 	// 流式响应相关字段
-	IsStreamingResponse bool   `gorm:"column:is_streaming_response;type:BOOLEAN;index" json:"is_streaming_response"` // 是否为流式响应
-	StreamingChunks     int    `gorm:"column:streaming_chunks;type:INT" json:"streaming_chunks"`                     // 流式响应分块数量
-	StreamingChunkSize  int    `gorm:"column:streaming_chunk_size;type:INT" json:"streaming_chunk_size"`             // 流式响应分块大小限制（字节）
-	MaxStreamingChunks  int    `gorm:"column:max_streaming_chunks;type:INT" json:"max_streaming_chunks"`             // 流式响应最大分块数量限制
-	StreamingData       string `gorm:"column:streaming_data;type:TEXT" json:"streaming_data"`                        // 流式响应数据摘要（格式化显示）
+	// IsStreamingResponse 是否流式响应：布尔列区分度极低，索引已移除
+	IsStreamingResponse bool   `gorm:"column:is_streaming_response;type:BOOLEAN" json:"is_streaming_response"` // 是否为流式响应
+	StreamingChunks     int    `gorm:"column:streaming_chunks;type:INT" json:"streaming_chunks"`               // 流式响应分块数量
+	StreamingChunkSize  int    `gorm:"column:streaming_chunk_size;type:INT" json:"streaming_chunk_size"`       // 流式响应分块大小限制（字节）
+	MaxStreamingChunks  int    `gorm:"column:max_streaming_chunks;type:INT" json:"max_streaming_chunks"`       // 流式响应最大分块数量限制
+	StreamingData       string `gorm:"column:streaming_data;type:TEXT" json:"streaming_data"`                  // 流式响应数据摘要（格式化显示）
 
 	// Logger日志字段（JSON格式存储）
 	LoggerLogs string `gorm:"column:logger_logs;type:JSON" json:"logger_logs"` // 通过logger记录的日志（JSON格式）
@@ -84,6 +129,9 @@ type LogEntryModel struct {
 	HasError   bool `gorm:"column:has_error;type:BOOLEAN;index" json:"has_error"` // 是否存在错误
 	ErrorCount int  `gorm:"column:error_count;type:INT" json:"error_count"`       // error级别日志数量
 	WarnCount  int  `gorm:"column:warn_count;type:INT" json:"warn_count"`         // warn级别日志数量
+
+	// StorageSize 条目字节数：保存时统计，列表页据此展示存储大小而无需读取正文大字段
+	StorageBytes int64 `gorm:"column:storage_size;type:BIGINT;default:0" json:"storage_bytes,omitempty"`
 }
 
 // TableName 实现自定义表名
@@ -155,19 +203,239 @@ func (ds *DatabaseStorage) logError(msg string) {
 }
 
 // autoMigrate 自动迁移表结构
+// 迁移完成后做一次旧索引清理（AutoMigrate 只增不删，已移除索引 tag 的旧索引需显式删除）
 func (ds *DatabaseStorage) autoMigrate() error {
 	// 创建临时模型用于迁移
 	model := &LogEntryModel{}
 
 	// 使用Set设置表名
-	return ds.db.Table(ds.tableName).AutoMigrate(model)
+	if err := ds.db.Table(ds.tableName).AutoMigrate(model); err != nil {
+		return err
+	}
+
+	ds.dropLegacyIndexes()
+	return nil
+}
+
+// dropLegacyIndexes 清理已无查询使用的旧单列索引（一次性，失败仅记录不阻断）
+// method / is_streaming_response 区分度极低、url_hash 无任何查询使用，
+// 每次插入都要维护这三个索引纯属浪费；按字段名解析索引（与创建时的默认命名一致），
+// 因此对「存在与否」兼容新旧表
+func (ds *DatabaseStorage) dropLegacyIndexes() {
+	for _, field := range []string{"method", "is_streaming_response", "url_hash"} {
+		if !ds.db.Migrator().HasIndex(&LogEntryModel{}, field) {
+			continue
+		}
+		if err := ds.db.Migrator().DropIndex(&LogEntryModel{}, field); err != nil {
+			ds.logError(fmt.Sprintf("debugger 数据库存储：清理旧索引 %s 失败: %v", field, err))
+		}
+	}
+}
+
+// EnableAsync 开启异步批量写入
+// 后台协程按 dbWriteBatchSize 条或 dbWriteFlushInterval 时间批量 upsert；
+// 经 Debugger.New 构造且未设置 SyncWrite 时自动调用，独立创建的存储器保持同步写入
+// 应在并发写入开始前调用（幂等，重复调用直接返回）
+//
+// 返回值：
+//   - *DatabaseStorage: 支持链式调用
+//
+// 异常：不触发 panic
+// 使用示例：
+//
+//	store, _ := NewDatabaseStorage(db, 1000)
+//	store.EnableAsync()
+func (ds *DatabaseStorage) EnableAsync() *DatabaseStorage {
+	if ds.async {
+		return ds
+	}
+	ds.async = true
+	ds.queue = make(chan *LogEntry, dbWriteQueueSize)
+	ds.pending = make(map[string]*LogEntry)
+	ds.flushReq = make(chan chan struct{})
+	ds.stopCh = make(chan struct{})
+	ds.workerDone = make(chan struct{})
+	go ds.writeWorker()
+	return ds
+}
+
+// Flush 冲刷异步写入队列
+// 阻塞直到队列内全部条目落库（或超时兜底返回）；同步模式为空操作。
+// 读路径（FindAll/Search/统计/清理）在返回前调用，保证刚保存的记录立即可查
+//
+// 参数：无
+// 返回值：无
+// 异常：不触发 panic；worker 已退出或超时时直接返回
+// 使用示例：
+//
+//	storage.Flush()
+//	entries, total, _ := storage.FindAll(1, 20, nil)
+func (ds *DatabaseStorage) Flush() {
+	if !ds.async {
+		return
+	}
+
+	// worker 已退出（Close 之后）无需冲刷
+	select {
+	case <-ds.workerDone:
+		return
+	default:
+	}
+
+	ds.flushMu.Lock()
+	defer ds.flushMu.Unlock()
+
+	done := make(chan struct{})
+	select {
+	case ds.flushReq <- done:
+	case <-ds.workerDone:
+		return
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		// 超时兜底：数据库长时间无响应时不阻塞读路径
+	}
+}
+
+// writeWorker 异步写入协程：攒批落库，Close 后冲刷剩余队列再退出
+func (ds *DatabaseStorage) writeWorker() {
+	defer close(ds.workerDone)
+
+	ticker := time.NewTicker(dbWriteFlushInterval)
+	defer ticker.Stop()
+
+	batch := make([]*LogEntry, 0, dbWriteBatchSize)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		ds.flushBatch(batch)
+		batch = batch[:0]
+	}
+
+	// drainAndFlush 清空当前队列并落库；随后若 pending 仍有残留（Save 刚登记、
+	// 尚未入队的条目），短暂让出后重试，保证冲刷请求返回时 pending 必然清空
+	drainAndFlush := func() {
+		for i := 0; i < 1000; i++ {
+			for {
+				select {
+				case entry := <-ds.queue:
+					batch = append(batch, entry)
+					if len(batch) >= dbWriteBatchSize {
+						flush()
+					}
+					continue
+				default:
+				}
+				break
+			}
+			flush()
+
+			ds.pendingMu.Lock()
+			n := len(ds.pending)
+			ds.pendingMu.Unlock()
+			if n == 0 {
+				return
+			}
+			runtime.Gosched()
+		}
+	}
+
+	for {
+		select {
+		case entry := <-ds.queue:
+			batch = append(batch, entry)
+			if len(batch) >= dbWriteBatchSize {
+				flush()
+			}
+		case done := <-ds.flushReq:
+			drainAndFlush()
+			close(done)
+		case <-ticker.C:
+			flush()
+		case <-ds.stopCh:
+			// 冲刷剩余队列后退出
+			drainAndFlush()
+			return
+		}
+	}
+}
+
+// flushBatch 批量 upsert 一批日志条目（writeWorker 内调用）
+// 同批内按 ID 去重保留最后一条（SQLite 的 DO UPDATE 不允许同批重复键）
+func (ds *DatabaseStorage) flushBatch(entries []*LogEntry) {
+	models := make([]LogEntryModel, 0, len(entries))
+	ids := make([]string, 0, len(entries))
+	byID := make(map[string]int, len(entries))
+
+	for _, entry := range entries {
+		model, err := ds.entryToModel(entry)
+		if err != nil {
+			ds.logError(fmt.Sprintf("debugger 数据库存储：转换日志条目失败: %v", err))
+			continue
+		}
+		if pos, exists := byID[model.ID]; exists {
+			models[pos] = *model
+			continue
+		}
+		byID[model.ID] = len(models)
+		models = append(models, *model)
+		ids = append(ids, model.ID)
+	}
+	if len(models) == 0 {
+		return
+	}
+
+	if err := ds.db.Table(ds.tableName).
+		Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			UpdateAll: true,
+		}).Create(&models).Error; err != nil {
+		ds.logError(fmt.Sprintf("debugger 数据库存储：批量保存日志失败: %v", err))
+	}
+
+	// 无论成败都移出 pending：成功后已落库，失败时该批已丢失，不应滞留内存
+	ds.pendingMu.Lock()
+	for _, id := range ids {
+		delete(ds.pending, id)
+	}
+	ds.pendingMu.Unlock()
+
+	ds.trimIfNeeded()
 }
 
 // Save 保存日志条目到数据库
-// 以主键 upsert 一次落库：HTTP 条目用新生成的 ID 插入，
-// 进程条目以同一 ID 二次保存补全结束时间与结果，两条路径共用同一条语句，
-// 省去原先「COUNT(*) + 存在性 SELECT + Create/Save」三次往返
+// 同步模式：以主键 upsert 一次落库（HTTP 条目用新生成的 ID 插入，
+// 进程条目以同一 ID 二次保存补全结束时间与结果），省去「COUNT(*) + 存在性 SELECT」往返；
+// 异步模式（EnableAsync）：条目值拷贝后入队即返回，由后台协程批量落库，
+// 队列满时退回同步兜底
 func (ds *DatabaseStorage) Save(entry *LogEntry) error {
+	if ds.async {
+		// 值拷贝后入队：调用方（如 ProcessLogger.EndProcess）拿到 FindByID 返回的
+		// 条目后会原地改字段再 Save，若与 worker 协程共享同一对象会构成数据竞争。
+		// 浅拷贝共享的 map/slice 字段调用方不会修改（EndProcess 只整体替换 LoggerLogs 切片）
+		e := *entry
+		ds.pendingMu.Lock()
+		ds.pending[e.ID] = &e
+		ds.pendingMu.Unlock()
+
+		select {
+		case ds.queue <- &e:
+			return nil
+		default:
+			// 队列满：移出 pending 后同步落库兜底
+			ds.pendingMu.Lock()
+			delete(ds.pending, e.ID)
+			ds.pendingMu.Unlock()
+		}
+	}
+	return ds.saveSync(entry)
+}
+
+// saveSync 同步保存：转换模型并主键 upsert 一次落库
+func (ds *DatabaseStorage) saveSync(entry *LogEntry) error {
 	// 转换为数据库模型
 	model, err := ds.entryToModel(entry)
 	if err != nil {
@@ -237,7 +505,21 @@ func (ds *DatabaseStorage) trimToMaxSize() {
 }
 
 // FindByID 根据ID查找日志条目
+// 异步模式下批量窗口内的条目尚未落库：pending 命中返回副本，
+// 保证「StartProcess 后立刻 GetProcessLogger/EndProcess」等读己之写语义不受影响，
+// 且调用方原地修改（EndProcess 补全字段）不会波及 worker 协程正在序列化的对象
 func (ds *DatabaseStorage) FindByID(id string) (*LogEntry, error) {
+	if ds.async {
+		ds.pendingMu.Lock()
+		entry, ok := ds.pending[id]
+		if ok {
+			cp := *entry
+			ds.pendingMu.Unlock()
+			return &cp, nil
+		}
+		ds.pendingMu.Unlock()
+	}
+
 	var model LogEntryModel
 
 	result := ds.db.Table(ds.tableName).Where("id = ?", id).First(&model)
@@ -258,7 +540,11 @@ func (ds *DatabaseStorage) FindByID(id string) (*LogEntry, error) {
 }
 
 // FindAll 查找所有日志条目，支持分页和过滤
+// 异步模式下返回前先冲刷写入队列，保证刚保存的记录立即可查（读己之写）
 func (ds *DatabaseStorage) FindAll(page, pageSize int, filters map[string]interface{}) ([]*LogEntry, int, error) {
+	// 异步写入尚未落库的部分先冲刷
+	ds.Flush()
+
 	// 构建查询
 	db := ds.db.Table(ds.tableName)
 
@@ -271,11 +557,11 @@ func (ds *DatabaseStorage) FindAll(page, pageSize int, filters map[string]interf
 		return nil, 0, fmt.Errorf("计算总数失败: %v", err)
 	}
 
-	// 分页查询
+	// 分页查询（列表投影：排除正文大字段，单页查询不再搬运 MB 级 LONGTEXT）
 	var models []LogEntryModel
 	offset := (page - 1) * pageSize
 
-	result := db.Order("timestamp DESC").Offset(offset).Limit(pageSize).Find(&models)
+	result := db.Select(listColumns).Order("timestamp DESC").Offset(offset).Limit(pageSize).Find(&models)
 	if result.Error != nil {
 		return nil, 0, fmt.Errorf("查询日志条目失败: %v", result.Error)
 	}
@@ -309,14 +595,22 @@ func (ds *DatabaseStorage) FindAll(page, pageSize int, filters map[string]interf
 //	[]*LogEntry: 包含关键词且符合过滤条件的日志条目列表（按时间倒序排列）
 //	int: 包含关键词且符合过滤条件的总条目数
 //	error: 如果搜索过程中发生错误返回错误信息，否则返回nil
+//
+// 说明:
+//   - 不再用 LOWER() 包裹列：MySQL 默认排序规则（utf8mb4_*_ci）本身不区分大小写，
+//     LOWER() 只会迫使数据库为每行正文生成小写副本，拖慢全表扫描
+//   - 列表投影排除正文大字段；调用方可经 start_time/end_time 限定时间窗缩小扫描范围
 func (ds *DatabaseStorage) Search(keyword string, page, pageSize int, filters map[string]interface{}) ([]*LogEntry, int, error) {
+	// 异步写入尚未落库的部分先冲刷
+	ds.Flush()
+
 	// 构建搜索查询
 	db := ds.db.Table(ds.tableName)
 
 	// 使用LIKE进行模糊搜索
 	// 搜索字段与内存/文件存储保持一致，额外包含 process_name 与 host
-	searchKeyword := "%" + strings.ToLower(keyword) + "%"
-	db = db.Where("LOWER(url) LIKE ? OR LOWER(request_body) LIKE ? OR LOWER(response_body) LIKE ? OR LOWER(error) LIKE ? OR LOWER(user_agent) LIKE ? OR LOWER(process_name) LIKE ? OR LOWER(host) LIKE ?",
+	searchKeyword := "%" + keyword + "%"
+	db = db.Where("url LIKE ? OR request_body LIKE ? OR response_body LIKE ? OR error LIKE ? OR user_agent LIKE ? OR process_name LIKE ? OR host LIKE ?",
 		searchKeyword, searchKeyword, searchKeyword, searchKeyword, searchKeyword, searchKeyword, searchKeyword)
 
 	// 应用额外的过滤条件
@@ -328,11 +622,11 @@ func (ds *DatabaseStorage) Search(keyword string, page, pageSize int, filters ma
 		return nil, 0, fmt.Errorf("计算总数失败: %v", err)
 	}
 
-	// 分页查询
+	// 分页查询（列表投影：排除正文大字段）
 	var models []LogEntryModel
 	offset := (page - 1) * pageSize
 
-	result := db.Order("timestamp DESC").Offset(offset).Limit(pageSize).Find(&models)
+	result := db.Select(listColumns).Order("timestamp DESC").Offset(offset).Limit(pageSize).Find(&models)
 	if result.Error != nil {
 		return nil, 0, fmt.Errorf("查询日志条目失败: %v", result.Error)
 	}
@@ -356,6 +650,9 @@ func (ds *DatabaseStorage) Cleanup(before time.Time) error {
 	if !isCleanupBoundaryValid(before) {
 		return fmt.Errorf("非法的清理时间点 %v：before 必须早于当前时间", before)
 	}
+
+	// 异步写入尚未落库的部分先冲刷，避免队列内条目被随后的条件删除漏掉或错删
+	ds.Flush()
 
 	result := ds.db.Table(ds.tableName).Where("timestamp < ?", before).Delete(&LogEntryModel{})
 	if result.Error != nil {
@@ -478,7 +775,16 @@ func (ds *DatabaseStorage) applyFilters(db *gorm.DB, filters map[string]interfac
 }
 
 // entryToModel 将LogEntry转换为数据库模型
+// 纯函数：不修改入参——异步模式下条目在 worker 协程序列化的同时，
+// 可能正被调用方（EndProcess 模式）持有并修改，回写 StorageBytes 会构成数据竞争
 func (ds *DatabaseStorage) entryToModel(entry *LogEntry) (*LogEntryModel, error) {
+	// 条目字节数缺失时补算（列表页与统计都依赖该列，避免读取正文估算）；
+	// 只写入模型，不回写 entry
+	storageBytes := entry.StorageBytes
+	if storageBytes == 0 {
+		storageBytes = entry.storageBytes()
+	}
+
 	model := &LogEntryModel{
 		ID:           entry.ID,
 		Timestamp:    entry.Timestamp,
@@ -494,6 +800,7 @@ func (ds *DatabaseStorage) entryToModel(entry *LogEntry) (*LogEntryModel, error)
 		RequestBody:  entry.RequestBody,
 		ResponseBody: entry.ResponseBody,
 		Error:        entry.Error,
+		StorageBytes: storageBytes,
 
 		// 进程相关字段
 		RecordType:  entry.RecordType,
@@ -592,6 +899,9 @@ func (ds *DatabaseStorage) modelToEntry(model *LogEntryModel) (*LogEntry, error)
 		HasError:   model.HasError,
 		ErrorCount: model.ErrorCount,
 		WarnCount:  model.WarnCount,
+
+		// 保存时统计的条目字节数
+		StorageBytes: model.StorageBytes,
 	}
 
 	// 解析JSON字段
@@ -645,7 +955,11 @@ func (ds *DatabaseStorage) generateURLHash(url string) string {
 }
 
 // GetStats 获取存储统计信息
+// 异步模式下返回前先冲刷写入队列，统计口径覆盖刚保存的记录
 func (ds *DatabaseStorage) GetStats() (map[string]interface{}, error) {
+	// 异步写入尚未落库的部分先冲刷
+	ds.Flush()
+
 	// 计算总数
 	var total int64
 	if err := ds.db.Table(ds.tableName).Count(&total).Error; err != nil {
@@ -682,32 +996,23 @@ func (ds *DatabaseStorage) GetStats() (map[string]interface{}, error) {
 		maxStreamingChunks = 0
 	}
 
-	// 估算存储大小（数据库存储难以精确计算，使用近似估算）
+	// 统计存储大小：直接对保存时统计的 storage_size 列求和。
+	// 不再用「读一条完整记录（含 LONGTEXT）估平均大小」的方式——那会为算个大小而搬运大字段
 	var estimatedSize int64
 	if total > 0 {
-		// 获取一个样本条目来估算平均大小
-		var sampleModel LogEntryModel
-		if err := ds.db.Table(ds.tableName).First(&sampleModel).Error; err == nil {
-			// 估算每个条目的平均大小
-			// 这里使用一个保守的估算因子，实际大小可能更大
-			estimatedSize = int64(len(sampleModel.ID) + len(sampleModel.URL) + len(sampleModel.Method) +
-				len(sampleModel.RequestBody) + len(sampleModel.ResponseBody) + len(sampleModel.Error) +
-				len(sampleModel.UserAgent) + len(sampleModel.ClientIP) + len(sampleModel.RequestID) +
-				len(sampleModel.RequestHeaders) + len(sampleModel.ResponseHeaders) +
-				len(sampleModel.QueryParams) + len(sampleModel.SessionData))
-
-			// 乘以总条目数，并考虑数据库索引和元数据的开销
-			estimatedSize = estimatedSize * total * 2 // 乘以2考虑数据库开销
+		if err := ds.db.Table(ds.tableName).Select("COALESCE(SUM(storage_size), 0)").Scan(&estimatedSize).Error; err != nil {
+			estimatedSize = 0
 		}
 	}
 
 	// 统一字段名，移除重复的total_entries字段
 	stats := map[string]interface{}{
-		"total_requests": total,                                               // 总请求数
-		"storage_size":   fmt.Sprintf("%.2f KB", float64(estimatedSize)/1024), // 存储大小（估算显示）
-		"max_size":       ds.maxSize,                                          // 最大存储条目数
-		"storage_type":   "database",                                          // 存储类型
-		"table_name":     ds.tableName,                                        // 数据表名
+		"total_requests": total,                                  // 总请求数
+		"storage_size":   formatStorageSize(estimatedSize),       // 存储大小（按列求和）
+		"used_bytes":     estimatedSize,                          // 原始字节数
+		"max_size":       ds.maxSize,                             // 最大存储条目数
+		"storage_type":   "database",                             // 存储类型
+		"table_name":     ds.tableName,                           // 数据表名
 	}
 
 	// 添加错误统计信息
@@ -737,6 +1042,8 @@ func (ds *DatabaseStorage) GetStats() (map[string]interface{}, error) {
 
 // GetMethods 获取所有HTTP方法统计
 func (ds *DatabaseStorage) GetMethods() (map[string]int, error) {
+	ds.Flush()
+
 	type MethodCount struct {
 		Method string
 		Count  int
@@ -760,6 +1067,8 @@ func (ds *DatabaseStorage) GetMethods() (map[string]int, error) {
 
 // GetStatusCodes 获取所有状态码统计
 func (ds *DatabaseStorage) GetStatusCodes() (map[int]int, error) {
+	ds.Flush()
+
 	type StatusCount struct {
 		StatusCode int
 		Count      int
@@ -783,6 +1092,8 @@ func (ds *DatabaseStorage) GetStatusCodes() (map[int]int, error) {
 
 // GetServices 获取服务标识统计（含空标识的条目计数，调用方可自行过滤空值）
 func (ds *DatabaseStorage) GetServices() (map[string]int, error) {
+	ds.Flush()
+
 	type ServiceCount struct {
 		ServiceName string
 		Count       int
@@ -805,8 +1116,13 @@ func (ds *DatabaseStorage) GetServices() (map[string]int, error) {
 }
 
 // Close 关闭数据库存储器
+// 异步模式下先冲刷剩余队列再返回，保证 Close 后所有已 Save 的条目都已落库；
+// 同步模式无缓冲，直接返回
 func (ds *DatabaseStorage) Close() error {
-	// GORM连接池会自动管理，这里不需要特殊操作
+	if ds.async {
+		ds.stopOnce.Do(func() { close(ds.stopCh) })
+		<-ds.workerDone
+	}
 	return nil
 }
 

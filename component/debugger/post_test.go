@@ -79,8 +79,8 @@ func TestPostRequestLogging(t *testing.T) {
 	// 执行请求
 	router.ServeHTTP(w, req)
 
-	// 等待日志被记录
-	time.Sleep(200 * time.Millisecond)
+	// 等待日志被记录（轮询等待，替代固定 Sleep 的确定性模式）
+	waitForEntries(t, storage, 1, 2*time.Second)
 
 	// 检查存储中是否有日志记录
 	entries, total, err := storage.FindAll(1, 10, nil)
@@ -149,8 +149,8 @@ func TestPostRequestWithError(t *testing.T) {
 	// 执行请求
 	router.ServeHTTP(w, req)
 
-	// 等待日志被记录
-	time.Sleep(200 * time.Millisecond)
+	// 等待日志被记录（轮询等待，替代固定 Sleep 的确定性模式）
+	waitForEntries(t, storage, 1, 2*time.Second)
 
 	// 检查存储中是否有日志记录
 	entries, total, err := storage.FindAll(1, 10, nil)

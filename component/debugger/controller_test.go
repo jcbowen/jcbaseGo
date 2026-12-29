@@ -1066,8 +1066,8 @@ func TestControllerIntegration(t *testing.T) {
 		assert.Equal(t, 200, resp.StatusCode)
 		resp.Body.Close()
 
-		// 等待日志被记录
-		time.Sleep(100 * time.Millisecond)
+		// 等待日志被记录（轮询等待，替代固定 Sleep 的确定性模式）
+		waitForEntries(t, storage, 1, 2*time.Second)
 
 		// 调试信息：检查存储实例是否一致
 		t.Log("=== 存储实例检查 ===")

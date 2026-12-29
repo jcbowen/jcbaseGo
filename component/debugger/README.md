@@ -183,7 +183,7 @@ config := &debugger.Config{
 	MaxBodySize:     1024,                    // 最大请求/响应体大小（KB），默认1MB
 	RetentionPeriod: 7 * 24 * time.Hour,      // 日志保留期限，默认7天
 	Level:           debugger.LevelWarn,     // 日志级别：LevelInfo/LevelWarn/LevelError/LevelSilent（默认：LevelWarn）
-	MaxRecords:      150,                     // 最大记录数量，默认150
+	MaxRecords:      0,                       // 最大记录数量，默认0=不限制（只按时间过期；>0 时按条数硬裁剪，生产建议保持0）
 
 	// 过滤配置
 	SkipPaths:        []string{"/static", "/health"}, // 跳过的路径
@@ -721,6 +721,8 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	// 进程正常退出前冲刷缓冲落盘（文件存储未冲刷的日志最多 31 条）
+	defer dbg.Close()
 
 	// 启动一个进程记录
 	logger := dbg.StartProcess("数据同步任务", "batch")
@@ -1784,33 +1786,52 @@ router.GET("/admin/debug/stats", func(c *gin.Context) {
 
 | 存储方式 | 创建方式 | 优点 | 缺点 | 适用场景 |
 |---------|----------|------|------|----------|
-| 内存存储器 | `NewMemoryStorage(maxSize)` | 速度快，零配置 | 数据易丢失，重启后清空 | 开发环境，临时调试 |
-| 文件存储器 | `NewFileStorage(path, maxSize)` | 数据持久化，易于备份 | 文件IO可能成为瓶颈 | 生产环境，中小规模应用 |
-| 数据库存储器 | `NewDatabaseStorage(db, tableName)` | 查询性能好，支持复杂查询 | 需要数据库依赖 | 生产环境，大规模应用 |
+| 内存存储器 | `NewMemoryStorage(maxSize)` | 速度快，零配置，统计O(1) | 数据易丢失，重启后清空 | 开发环境，临时调试 |
+| 文件存储器 | `NewFileStorage(path, maxSize)` | 数据持久化，分段追加写，查询不随总量退化 | 正文搜索需扫描候选段 | 生产环境，中小规模应用 |
+| 数据库存储器 | `NewDatabaseStorage(db, maxSize, tableName...)` | 查询性能好，支持复杂查询，异步批量写入 | 需要数据库依赖 | 生产环境，大规模应用 |
 
 ### 存储创建示例
 
 ```go
-// 内存存储器（默认10000条记录）
+// 内存存储器（maxSize=0 表示无限制，按需扩容；>0 表示条数上限）
 memoryStorage, err := debugger.NewMemoryStorage()
-
-// 内存存储器（自定义最大记录数）
 memoryStorage, err := debugger.NewMemoryStorage(5000)
 
-// 文件存储器（默认路径，默认10000条记录）
-fileStorage, err := debugger.NewFileStorage("/var/log/debug_logs")
-
-// 文件存储器（自定义最大记录数）
+// 文件存储器（maxSize=0 表示不限制条数，只按 retention_period 过期；>0 有 O(n) 裁剪成本，生产建议 0）
+fileStorage, err := debugger.NewFileStorage("/var/log/debug_logs", 0)
 fileStorage, err := debugger.NewFileStorage("/var/log/debug_logs", 20000)
 
-// 数据库存储器（需要GORM连接）
-databaseStorage, err := debugger.NewDatabaseStorage(db, "debug_logs")
+// 数据库存储器（需要GORM连接；独立创建默认同步写入，经 Debugger.New 构造默认异步批量）
+databaseStorage, err := debugger.NewDatabaseStorage(db, 0, "debug_logs")
 
 // 推荐使用便捷构造函数直接创建调试器
 dbg, err := debugger.NewWithMemoryStorage(1000)  // 内存存储
-dbg, err := debugger.NewWithFileStorage("/var/log/debug_logs", 5000)  // 文件存储
-dbg, err := debugger.NewProductionDebugger("/var/log/debug_logs")  // 生产环境配置
+dbg, err := debugger.NewWithFileStorage("/var/log/debug_logs", 0)  // 文件存储
+dbg, err := debugger.NewProductionDebugger("/var/log/debug_logs")  // 生产环境配置（文件存储，条数不限制）
 ```
+
+### 存储实现说明（2026-12 存储优化）
+
+**内存存储器**：动态扩容的环形缓冲区，`maxSize=0` 表示真正无限制；`GetStats` 为 O(1)（统计在保存路径增量维护）；
+列表查询倒序扫描无拷贝无排序；正文关键词匹配全程零内存分配。可通过 `Config.MaxMemoryMB` 设置内存预算，
+超出预算按时间淘汰最旧记录。
+
+**文件存储器**：分段追加写架构——正文按天/大小切分为 `logs-*.ndjson`（一条日志一行），配套 `logs-*.idx` 索引；
+列表、统计只读内存索引（零磁盘 I/O），详情按偏移量 seek 读一行，关键词搜索先按索引过滤候选行再扫描正文。
+保存后立即可查（索引同步更新），进程被强杀最多丢失缓冲内未冲刷的少量日志——**正常退出前应调用 `dbg.Close()`** 冲刷缓冲落盘并停止周期清理。
+同 ID 更新（进程记录补全）总是追加新行：旧段索引即时重写剔除旧行（当前段索引在缓冲中除外，由恢复兜底），
+引用归零的段文件立即回收，磁盘预算不会删除正在写入的当前段；
+重启恢复按 ID 去重（段名升序即时间序，后写胜），崩溃在任何中间态都不会产生重复条目或过期状态复活。
+旧格式（一条日志一个 `.json`）文件在创建时一次性迁入 `_legacy` 子目录并导入索引。
+`Config.MaxDiskSizeMB` 提供磁盘总量兜底（超出按段删除最旧日志）。
+
+**数据库存储器**：经 `Debugger.New` 构造时默认异步批量写入（100 条或 500ms 批量 upsert，`sync_write: true` 关闭），
+请求线程不再等待 INSERT；读路径（列表/搜索/统计/清理）返回前自动冲刷队列，保证刚保存的记录立即可查；
+异步写入使用条目值拷贝（Save 时刻快照），调用方 Save 后修改原对象（如 EndProcess 补全字段）不构成数据竞争，
+进程退出前调用 `dbg.Close()` 冲刷队列；
+列表查询投影排除正文大字段；搜索不再用 `LOWER()` 包裹列（MySQL 默认排序规则本身不区分大小写）；
+`method` / `is_streaming_response` / `url_hash` 的单列索引已移除（区分度低或无查询使用），
+新增 `(record_type, timestamp)` 复合索引，旧索引在启动迁移时自动清理。
 
 ### 多服务共享存储（ServiceName）
 
@@ -1836,18 +1857,20 @@ dbg, err := debugger.New(config)
 ### 生产环境配置
 
 1. **使用LevelInfo级别**: 避免记录请求体和响应体，减少存储空间
-2. **定期清理旧日志**: 设置自动清理策略
-3. **使用数据库索引**: 对常用查询字段创建索引
-4. **限制日志大小**: 设置单个日志文件的最大大小
+2. **保持 MaxRecords 默认 0（不限制）**: 日志只按 `RetentionPeriod` 时间过期，所有日志一视同仁——按条数硬裁剪是「忙天日志被挤掉」的根源
+3. **定期清理旧日志**: 设置 `RetentionPeriod`（默认 7 天），`New()` 会自动启动周期清理，无需手工 ticker
+4. **文件存储磁盘兜底**: 磁盘紧张时配置 `MaxDiskSizeMB`，超出后按段删除最旧的日志文件
+5. **数据库存储保持异步写入**: 默认异步批量 upsert（100 条或 500ms 一批），请求线程不再等待 INSERT；仅当要求每条保存立即可查时设置 `SyncWrite: true`
 
 ### 清理策略示例
 
 ```go
-// 定期清理7天前的日志
+// RetentionPeriod 已内置周期清理（New() 自动启动），通常无需额外代码。
+// 需要自定义节奏时也可以手动调用：
 func cleanupOldLogs() {
 	ticker := time.NewTicker(24 * time.Hour) // 每天执行一次
 	defer ticker.Stop()
-	
+
 	for range ticker.C {
 		sevenDaysAgo := time.Now().AddDate(0, 0, -7)
 		err := queryManager.Cleanup(sevenDaysAgo)
@@ -1972,9 +1995,15 @@ type Config struct {
 	Enabled                 bool            // 是否启用调试器
 	Storage                 Storage         // 存储器实例
 	MaxBodySize             int64           // 最大请求/响应体大小（KB）
-	RetentionPeriod         time.Duration   // 日志保留期限
+	RetentionPeriod         time.Duration   // 日志保留期限（默认 7 天，日志按时间过期的主要手段）
 	Level                   LogLevel        // 日志级别
-	MaxRecords              int             // 最大记录数量
+	MaxRecords              int             // 最大记录数量，默认 0 = 不限制（日志只按时间过期；>0 时按条数硬裁剪，忙天挤掉日志的根源，生产建议保持 0）
+	StatsCacheTTL           time.Duration   // 统计缓存时长（GetStats 等），默认 5s；<0 关闭缓存（每次直查），0 归一化为默认值
+	SearchDefaultWindow     time.Duration   // 关键词搜索默认时间窗，默认 24h；<0 不限定，0 归一化为默认值
+	MaxDiskSizeMB           int64           // 文件存储磁盘总量上限（MB），0 = 不限制，超出按段删最旧
+	SegmentMaxSizeMB        int64           // 文件存储单分段大小上限（MB），默认 64
+	MaxMemoryMB             int64           // 内存存储内存预算（MB），0 = 不限制，超出按时间淘汰最旧
+	SyncWrite               bool            // 数据库存储关闭异步批量写入（默认异步：100 条或 500ms 批量 upsert），要求立即可查时置 true
 	SkipPaths               []string        // 跳过的路径
 	SkipMethods             []string        // 跳过的HTTP方法
 	AutoSkipStatic          *bool           // 是否自动跳过静态资源请求（*bool 三态：nil=默认开启，显式false关闭）
@@ -2045,7 +2074,10 @@ func NewSimpleDebugger() (*Debugger, error)                    // 创建简单�
 func NewWithMemoryStorage(maxRecords int) (*Debugger, error)   // 创建使用内存存储的调试器，指定最大记录数
 func NewWithFileStorage(path string, maxRecords int) (*Debugger, error) // 创建使用文件存储的调试器，指定存储路径和最大记录数
 func NewWithCustomStorage(customStorage Storage) (*Debugger, error)      // 创建使用自定义存储器的调试器
-func NewProductionDebugger(storagePath string) (*Debugger, error)        // 创建生产环境调试器，使用文件存储（1000条记录）
+func NewProductionDebugger(storagePath string) (*Debugger, error)        // 创建生产环境调试器，使用文件存储（条数不限制，只按时间与磁盘预算过期）
+
+// 生命周期管理：进程正常退出前调用，冲刷文件存储缓冲 / 数据库异步写入队列，并停止周期清理
+func (d *Debugger) Close() error
 
 // 存储器构造函数
 func NewMemoryStorage(maxRecords int) (Storage, error)                  // 创建内存存储器

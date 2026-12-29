@@ -37,6 +37,34 @@ func boolPtr(v bool) *bool {
 	return &v
 }
 
+// waitForEntries 轮询等待存储中累计记录数达到 want（确定性等待，替代固定 Sleep 的时序模式）
+// 函数名：waitForEntries
+// 参数：
+//   - t: 测试对象，超时立即 Fatal 终止
+//   - storage: 目标存储
+//   - want: 期望的最少记录数
+//   - timeout: 最长等待时长
+//
+// 返回值：无
+// 异常：不触发 panic；单次查询错误按未达成处理，超时以 Fatal 终止测试
+// 使用示例：
+//
+//	waitForEntries(t, storage, 1, 2*time.Second)
+func waitForEntries(t *testing.T, storage Storage, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		_, total, err := storage.FindAll(1, 1, nil)
+		if err == nil && total >= want {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("等待 %v 后存储记录数仍未达到 %d", timeout, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestIsCleanupBoundaryValid 清理时间点守卫：零值与未来时间都不允许清表
 func TestIsCleanupBoundaryValid(t *testing.T) {
 	assert.False(t, isCleanupBoundaryValid(time.Time{}), "零值时间会让 before 之前的判断变成全表命中")

@@ -1,7 +1,6 @@
 package debugger
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -12,85 +11,284 @@ import (
 
 // MemoryStorage 内存存储器实现
 // 将调试日志保存在内存中，适合开发环境使用
+//
+// 存储结构为动态扩容的环形缓冲区：
+//   - maxSize > 0：容量上限为 maxSize，写满后按时间覆盖最旧条目（FIFO）；
+//   - maxSize == 0：不限制条数，缓冲区按需倍增，仅在 Cleanup 或内存预算超限时淘汰；
+//   - memoryBudget > 0：占用字节数超过预算时淘汰最旧条目（与 maxSize 条数上限取并集）。
+//
+// 统计口径（总数、字节量、错误数、耗时、流式指标）在 Save 路径增量维护，
+// GetStats 为 O(1)，不再每次遍历全部条目做 json.Marshal
 type MemoryStorage struct {
-	entries []*LogEntry    // 日志条目环形缓冲区
-	index   map[string]int // ID到索引的映射
-	mutex   sync.RWMutex   // 读写锁
-	maxSize int            // 最大存储条目数
-	head    int            // 下一个要插入的位置
-	count   int            // 当前存储的条目数量
+	buf   []*LogEntry    // 环形缓冲区（动态扩容）
+	index map[string]int // ID到缓冲区下标的映射
+	mutex sync.RWMutex   // 读写锁
+	maxSize int          // 最大存储条目数（0表示无限制）
+	head    int          // 最旧条目在缓冲区中的位置
+	count   int          // 当前存储的条目数量
+	memoryBudget int64  // 内存预算（字节），0表示无限制
+	sorted  bool         // 缓冲区是否按时间升序（保存乱序时置 false，查询时物理重排自愈）
+
+	// 增量统计：Save 路径维护，GetStats 直接读取
+	usedBytes       int64
+	errCount        int64
+	totalDuration   time.Duration
+	streamingCount  int64
+	streamingChunks int64
+	maxChunkCount   int
 }
 
 // NewMemoryStorage 创建新的内存存储器
-// maxSize: 最大存储条目数（0表示无限制）
+// maxSize: 最大存储条目数（0表示无限制，按需扩容）
 func NewMemoryStorage(maxSize ...int) (*MemoryStorage, error) {
-	size := 10000 // 默认最大10000条
+	size := 0
 	if len(maxSize) > 0 && maxSize[0] > 0 {
 		size = maxSize[0]
 	}
 
+	initialCap := size
+	if initialCap == 0 {
+		initialCap = 64 // 无限制模式从 64 条起按倍扩容
+	}
+
 	return &MemoryStorage{
-		entries: make([]*LogEntry, size), // 预分配环形缓冲区
-		index:   make(map[string]int),
+		buf:   make([]*LogEntry, initialCap),
+		index: make(map[string]int),
 		maxSize: size,
 		head:    0,
 		count:   0,
+		sorted:  true,
 	}, nil
 }
 
-// Save 保存日志条目到内存
-// 将HTTP记录或进程记录保存到内存存储中，支持自动清理和更新机制
-// 该方法确保存储的线程安全性，并维护ID索引以提高查询性能
+// SetMemoryBudget 设置内存预算（字节）
+// 占用超过预算时按时间淘汰最旧条目；0 表示无限制（默认）
 //
-// 参数:
+// 参数：
+//   - budget: 预算字节数，<=0 视为无限制
+//
+// 返回值：
+//   - *MemoryStorage: 支持链式调用
+//
+// 异常：不触发 panic
+// 使用示例：
+//
+//	store, _ := NewMemoryStorage(0)
+//	store.SetMemoryBudget(64 * 1024 * 1024) // 最多占用约64MB
+func (ms *MemoryStorage) SetMemoryBudget(budget int64) *MemoryStorage {
+	if budget < 0 {
+		budget = 0
+	}
+	ms.mutex.Lock()
+	ms.memoryBudget = budget
+	ms.mutex.Unlock()
+	return ms
+}
+
+// addStatsLocked 累加条目的增量统计（持锁调用）
+func (ms *MemoryStorage) addStatsLocked(entry *LogEntry) {
+	ms.usedBytes += entry.StorageBytes
+	if entry.Error != "" {
+		ms.errCount++
+	}
+	ms.totalDuration += entry.Duration
+	if entry.IsStreamingResponse {
+		ms.streamingCount++
+		ms.streamingChunks += int64(entry.StreamingChunks)
+		if entry.StreamingChunks > ms.maxChunkCount {
+			ms.maxChunkCount = entry.StreamingChunks
+		}
+	}
+}
+
+// removeStatsLocked 扣减条目的增量统计（持锁调用，用于替换/淘汰）
+func (ms *MemoryStorage) removeStatsLocked(entry *LogEntry) {
+	ms.usedBytes -= entry.StorageBytes
+	if entry.Error != "" {
+		ms.errCount--
+	}
+	ms.totalDuration -= entry.Duration
+	if entry.IsStreamingResponse {
+		ms.streamingCount--
+		ms.streamingChunks -= int64(entry.StreamingChunks)
+	}
+}
+
+// growLocked 缓冲区写满且未达条数上限时倍增容量（持锁调用）。
+// 按时间顺序把环形内容平铺到新缓冲区头部，并重建 ID 下标映射
+func (ms *MemoryStorage) growLocked() {
+	newCap := len(ms.buf) * 2
+	if newCap == 0 {
+		newCap = 64
+	}
+	if ms.maxSize > 0 && newCap > ms.maxSize {
+		newCap = ms.maxSize
+	}
+
+	newBuf := make([]*LogEntry, newCap)
+	for k := 0; k < ms.count; k++ {
+		newBuf[k] = ms.buf[(ms.head+k)%len(ms.buf)]
+	}
+	ms.buf = newBuf
+	ms.head = 0
+	for k := 0; k < ms.count; k++ {
+		ms.index[ms.buf[k].ID] = k
+	}
+}
+
+// evictOldestLocked 淘汰最旧条目（持锁调用），由内存预算超限触发
+func (ms *MemoryStorage) evictOldestLocked() {
+	if ms.count == 0 {
+		return
+	}
+	pos := ms.head
+	old := ms.buf[pos]
+	if old != nil {
+		delete(ms.index, old.ID)
+		ms.removeStatsLocked(old)
+	}
+	ms.buf[pos] = nil
+	ms.head = (ms.head + 1) % len(ms.buf)
+	ms.count--
+}
+
+// newestLocked 返回最新的条目（持锁调用），缓冲区为空时返回 nil
+func (ms *MemoryStorage) newestLocked() *LogEntry {
+	if ms.count == 0 || len(ms.buf) == 0 {
+		return nil
+	}
+	return ms.buf[(ms.head+ms.count-1)%len(ms.buf)]
+}
+
+// trackOrderLocked 维护缓冲区有序性标记（持锁调用）
+// prevNewest 为插入前缓冲区最新条目；新条目时间早于它即视为乱序
+func (ms *MemoryStorage) trackOrderLocked(prevNewest, entry *LogEntry) {
+	if prevNewest != nil && prevNewest.ID != entry.ID && entry.Timestamp.Before(prevNewest.Timestamp) {
+		ms.sorted = false
+	}
+}
+
+// ensureSortedLocked 保证缓冲区按时间升序排列（持锁调用）
+// 有序时直接返回（零成本）；乱序时物理重排：收集全部条目升序排序后
+// 依次写回环形位置（head 起 oldest→newest），重建 ID 下标并复位有序标记
+func (ms *MemoryStorage) ensureSortedLocked() {
+	if ms.sorted || ms.count <= 1 {
+		ms.sorted = true
+		return
+	}
+
+	entries := make([]*LogEntry, 0, ms.count)
+	ms.eachReverseLocked(func(entry *LogEntry) bool {
+		entries = append(entries, entry) // 倒序收集 = 近似降序
+		return true
+	})
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Timestamp.Before(entries[j].Timestamp)
+	})
+
+	for k, entry := range entries {
+		pos := (ms.head + k) % len(ms.buf)
+		ms.buf[pos] = entry
+		ms.index[entry.ID] = pos
+	}
+	ms.sorted = true
+}
+
+// Save 保存日志条目到内存
+// 条目ID已存在时原位更新（进程记录的动态更新），否则按环形缓冲区插入；
+// 达到 maxSize 后覆盖最旧条目（FIFO），达到内存预算后同样淘汰最旧条目。
+// 增量统计与 ID 下标映射随插入/替换同步维护，时间复杂度 O(1)（扩容均摊）
+//
+// 参数：
 //
 //	entry: 要保存的日志条目，包含HTTP记录或进程记录的完整信息
 //
-// 返回值:
+// 返回值：
 //
 //	error: 如果保存过程中发生错误返回错误信息，否则返回nil
-//
-// 保存逻辑:
-//   - 如果条目ID已存在，则更新现有条目（支持进程记录的动态更新）
-//   - 使用环形缓冲区存储条目，当超过最大存储限制时，自动覆盖最旧的条目（FIFO策略）
-//   - 维护ID到索引的映射，提高FindByID等操作的性能
-//   - 使用读写锁确保多线程环境下的数据一致性
-//   - 时间复杂度O(1)，避免了重建索引的开销
 func (ms *MemoryStorage) Save(entry *LogEntry) error {
 	ms.mutex.Lock()
 	defer ms.mutex.Unlock()
 
-	// 检查是否已存在相同ID的条目
+	if entry.StorageBytes == 0 {
+		entry.StorageBytes = entry.storageBytes()
+	}
+
+	// 记录插入前的有序性：新条目时间早于当前最新条目即视为乱序
+	prevNewest := ms.newestLocked()
+	ms.trackOrderLocked(prevNewest, entry)
+
+	// 已存在相同ID的条目：原位更新并同步增量统计
 	if idx, exists := ms.index[entry.ID]; exists {
-		// 更新现有条目
-		ms.entries[idx] = entry
+		if old := ms.buf[idx]; old != nil {
+			ms.removeStatsLocked(old)
+		}
+		ms.buf[idx] = entry
+		ms.addStatsLocked(entry)
+		// 原位替换的条目可能变大而超预算，与其他写入路径同口径兜底
+		ms.enforceMemoryBudgetLocked()
 		return nil
 	}
 
-	// 计算要插入的位置
-	insertPos := ms.head
-
-	// 如果缓冲区已满，需要覆盖最旧的条目
-	if ms.count >= ms.maxSize {
-		// 获取要被覆盖的旧条目ID
-		oldEntry := ms.entries[insertPos]
-		if oldEntry != nil {
-			// 从索引中删除旧条目
-			delete(ms.index, oldEntry.ID)
+	// 条数上限已满：覆盖 head 位置的最旧条目
+	if ms.maxSize > 0 && ms.count >= ms.maxSize {
+		if old := ms.buf[ms.head]; old != nil {
+			delete(ms.index, old.ID)
+			ms.removeStatsLocked(old)
 		}
-	} else {
-		// 缓冲区未满，增加计数
-		ms.count++
+		ms.buf[ms.head] = entry
+		ms.index[entry.ID] = ms.head
+		ms.head = (ms.head + 1) % len(ms.buf)
+		ms.addStatsLocked(entry)
+
+		// 内存预算兜底（大条目可能在远小于条数上限时就超预算）
+		ms.enforceMemoryBudgetLocked()
+		return nil
 	}
 
-	// 插入新条目
-	ms.entries[insertPos] = entry
-	ms.index[entry.ID] = insertPos
+	// 容量维度写满：先扩容再插入
+	if ms.count == len(ms.buf) {
+		ms.growLocked()
+	}
+	pos := (ms.head + ms.count) % len(ms.buf)
+	ms.buf[pos] = entry
+	ms.index[entry.ID] = pos
+	ms.count++
+	ms.addStatsLocked(entry)
 
-	// 更新head指针，指向下一个要插入的位置
-	ms.head = (ms.head + 1) % ms.maxSize
-
+	ms.enforceMemoryBudgetLocked()
 	return nil
+}
+
+// enforceMemoryBudgetLocked 内存预算超限时按时间淘汰最旧条目（持锁调用）
+func (ms *MemoryStorage) enforceMemoryBudgetLocked() {
+	if ms.memoryBudget <= 0 {
+		return
+	}
+	for ms.usedBytes > ms.memoryBudget && ms.count > 0 {
+		ms.evictOldestLocked()
+	}
+}
+
+// eachReverseLocked 按时间倒序遍历缓冲区（持锁调用）。
+// 环形缓冲区按插入顺序即时间顺序排列，倒序读取无需拷贝与排序
+// 参数：
+//   - fn: 回调，返回 false 时提前终止遍历
+func (ms *MemoryStorage) eachReverseLocked(fn func(entry *LogEntry) bool) {
+	n := len(ms.buf)
+	if n == 0 || ms.count == 0 {
+		return
+	}
+	for k := 0; k < ms.count; k++ {
+		pos := ((ms.head + ms.count - 1 - k) % n + n) % n
+		entry := ms.buf[pos]
+		if entry == nil {
+			continue
+		}
+		if !fn(entry) {
+			return
+		}
+	}
 }
 
 // FindByID 根据ID查找日志条目
@@ -99,164 +297,103 @@ func (ms *MemoryStorage) FindByID(id string) (*LogEntry, error) {
 	defer ms.mutex.RUnlock()
 
 	if idx, exists := ms.index[id]; exists {
-		return ms.entries[idx], nil
+		return ms.buf[idx], nil
 	}
 
 	return nil, fmt.Errorf("未找到ID为 %s 的日志条目", id)
 }
 
 // FindAll 查找所有日志条目，支持分页和过滤
-// 优化性能：实现真正的分页查询，避免全量数据遍历
-// 优化并发：减少锁持有时间，提高并发性能
-// 该方法提供统一的查询接口，适用于HTTP记录和进程记录的检索
+// 环形缓冲区按时间升序维护（保存乱序时在查询路径物理重排自愈），
+// 直接倒序扫描并即时过滤，凑够一页即停；全程无拷贝、无排序
 //
-// 参数:
+// 参数：
 //
 //	page: 页码（从1开始）
 //	pageSize: 每页显示数量
 //	filters: 过滤条件映射，支持record_type、method、status_code、url、process_name、process_id等字段
 //
-// 返回值:
+// 返回值：
 //
 //	[]*LogEntry: 符合条件的日志条目列表（按时间倒序排列）
 //	int: 符合条件的总条目数
 //	error: 如果查询过程中发生错误返回错误信息，否则返回nil
-//
-// 优化逻辑:
-//   - 首先收集所有有效的日志条目（非nil）
-//   - 计算符合条件的总条目数
-//   - 按时间倒序排序后，只返回当前页需要的数据
-//   - 支持空过滤条件，返回分页数据
-//   - 减少锁持有时间，提高并发性能
 func (ms *MemoryStorage) FindAll(page, pageSize int, filters map[string]interface{}) ([]*LogEntry, int, error) {
-	// 收集所有有效的日志条目
-	ms.mutex.RLock()
-	var allEntries []*LogEntry
-	for _, entry := range ms.entries {
-		if entry != nil {
-			allEntries = append(allEntries, entry)
-		}
-	}
-	ms.mutex.RUnlock()
+	// 写锁：乱序时需要物理重排缓冲区
+	ms.mutex.Lock()
+	defer ms.mutex.Unlock()
+	ms.ensureSortedLocked()
 
-	// 应用过滤器
-	var filteredEntries []*LogEntry
-	for _, entry := range allEntries {
-		if ms.filterEntry(entry, filters) {
-			filteredEntries = append(filteredEntries, entry)
-		}
-	}
-
-	total := len(filteredEntries)
-
-	// 检查是否需要返回空结果
-	if total == 0 {
-		return []*LogEntry{}, 0, nil
-	}
-
-	// 按时间倒序排序
-	sort.Slice(filteredEntries, func(i, j int) bool {
-		return filteredEntries[i].Timestamp.After(filteredEntries[j].Timestamp)
-	})
-
-	// 计算分页范围
+	// 倒序扫描：先统计总数（指针级遍历），再收集当前页
+	total := 0
+	var result []*LogEntry
 	start := (page - 1) * pageSize
 	end := start + pageSize
 
-	if start >= total {
-		return []*LogEntry{}, total, nil
-	}
+	ms.eachReverseLocked(func(entry *LogEntry) bool {
+		if !ms.filterEntry(entry, filters) {
+			return true
+		}
+		if total >= start && total < end {
+			result = append(result, entry)
+		}
+		total++
+		return true
+	})
 
-	if end > total {
-		end = total
-	}
-
-	// 返回分页数据
-	return filteredEntries[start:end], total, nil
+	return result, total, nil
 }
 
 // Search 搜索日志内容，支持分页和过滤
-// 优化性能：实现真正的分页搜索，避免全量数据遍历
-// 优化并发：减少锁持有时间，提高并发性能
-// 在日志条目的多个字段中进行全文搜索，支持HTTP记录和进程记录的关键词检索
-// 该方法提供不区分大小写的搜索功能，适用于快速查找特定内容的日志记录
+// 与 FindAll 同样走倒序扫描，关键词只做一次小写归一化，
+// 正文匹配全程不分配内存（ASCII 大小写折叠，多字节字符逐字节比较）
 //
-// 参数:
+// 参数：
 //
 //	keyword: 搜索关键词，支持在进程名称、URL、请求体、响应体、错误信息等字段中搜索
 //	page: 页码（从1开始）
 //	pageSize: 每页显示数量
 //	filters: 过滤条件映射，支持record_type、method、status_code、url、process_name、process_id等字段
 //
-// 返回值:
+// 返回值：
 //
 //	[]*LogEntry: 包含关键词且符合过滤条件的日志条目列表（按时间倒序排列）
 //	int: 包含关键词且符合过滤条件的总条目数
 //	error: 如果搜索过程中发生错误返回错误信息，否则返回nil
 //
-// 优化逻辑:
-//   - 首先收集所有有效的日志条目（非nil）
-//   - 搜索符合条件的条目
-//   - 应用额外的过滤条件
-//   - 按时间倒序排序后，只返回当前页需要的数据
-//   - 减少锁持有时间，提高并发性能
-//
 // 搜索范围:
-//   - 进程名称（process_name）
-//   - URL路径（url）
-//   - 请求体（request_body）
-//   - 响应体（response_body）
-//   - 错误信息（error）
-//   - 请求头（request_headers）的所有值
-//   - 响应头（response_headers）的所有值
+//   - 进程名称（process_name）、URL路径（url）、请求体（request_body）
+//   - 响应体（response_body）、错误信息（error）、用户代理、域名
+//   - 请求头（request_headers）与响应头（response_headers）的所有值
 func (ms *MemoryStorage) Search(keyword string, page, pageSize int, filters map[string]interface{}) ([]*LogEntry, int, error) {
-	// 收集所有有效的日志条目
-	ms.mutex.RLock()
-	var allEntries []*LogEntry
-	for _, entry := range ms.entries {
-		if entry != nil {
-			allEntries = append(allEntries, entry)
-		}
-	}
-	ms.mutex.RUnlock()
+	kw := strings.ToLower(keyword)
 
-	// 搜索符合条件的条目，并应用过滤条件
-	var matchedEntries []*LogEntry
-	for _, entry := range allEntries {
-		if ms.containsKeyword(entry, keyword) && ms.filterEntry(entry, filters) {
-			matchedEntries = append(matchedEntries, entry)
-		}
-	}
+	// 写锁：乱序时需要物理重排缓冲区
+	ms.mutex.Lock()
+	defer ms.mutex.Unlock()
+	ms.ensureSortedLocked()
 
-	total := len(matchedEntries)
-
-	// 检查是否需要返回空结果
-	if total == 0 {
-		return []*LogEntry{}, 0, nil
-	}
-
-	// 按时间倒序排序
-	sort.Slice(matchedEntries, func(i, j int) bool {
-		return matchedEntries[i].Timestamp.After(matchedEntries[j].Timestamp)
-	})
-
-	// 计算分页范围
+	total := 0
+	var result []*LogEntry
 	start := (page - 1) * pageSize
 	end := start + pageSize
 
-	if start >= total {
-		return []*LogEntry{}, total, nil
-	}
+	ms.eachReverseLocked(func(entry *LogEntry) bool {
+		if !ms.containsKeyword(entry, kw) || !ms.filterEntry(entry, filters) {
+			return true
+		}
+		if total >= start && total < end {
+			result = append(result, entry)
+		}
+		total++
+		return true
+	})
 
-	if end > total {
-		end = total
-	}
-
-	// 返回分页数据
-	return matchedEntries[start:end], total, nil
+	return result, total, nil
 }
 
 // Cleanup 清理过期日志
+// 清理后把保留条目紧凑排列到缓冲区头部并重建下标，统计按保留条目重算
 func (ms *MemoryStorage) Cleanup(before time.Time) error {
 	// 与 DatabaseStorage 同口径：非法时间点会让「timestamp < before」命中全部条目
 	if !isCleanupBoundaryValid(before) {
@@ -266,35 +403,54 @@ func (ms *MemoryStorage) Cleanup(before time.Time) error {
 	ms.mutex.Lock()
 	defer ms.mutex.Unlock()
 
-	// 重置索引
-	ms.index = make(map[string]int)
-	newHead := 0
-	newCount := 0
-
-	// 遍历所有条目，保留未过期的
-	for i := 0; i < ms.maxSize; i++ {
-		entry := ms.entries[i]
-		if entry != nil && !entry.Timestamp.Before(before) {
-			// 保留未过期的条目，重新放入环形缓冲区
-			ms.entries[newHead] = entry
-			ms.index[entry.ID] = newHead
-			newHead = (newHead + 1) % ms.maxSize
-			newCount++
-		} else {
-			// 删除过期的条目
-			ms.entries[i] = nil
+	// 保留未过期条目，紧凑排列；其余槽位清空
+	kept := make([]*LogEntry, 0, ms.count)
+	for i := 0; i < len(ms.buf); i++ {
+		entry := ms.buf[i]
+		if entry == nil {
+			continue
 		}
+		if entry.Timestamp.Before(before) {
+			ms.buf[i] = nil
+			continue
+		}
+		kept = append(kept, entry)
 	}
 
-	// 保留条目被紧凑地重放到 [0, newCount) 区间，其余槽位一律清空。
-	// 旧写法按 (newHead+i) 取模从 newHead 之后开始清，会绕回下标 0 抹掉刚保留的第一条
-	for i := newCount; i < ms.maxSize; i++ {
-		ms.entries[i] = nil
+	// 重置缓冲区与下标：保留条目平铺到 [0, len(kept))，head 归零
+	ms.buf = make([]*LogEntry, max(len(kept), len(ms.buf)))
+	ms.index = make(map[string]int, len(kept))
+	for i, entry := range kept {
+		ms.buf[i] = entry
+		ms.index[entry.ID] = i
+	}
+	ms.head = 0
+	ms.count = len(kept)
+
+	// 有序性随保留条目的相对顺序重算（原缓冲区升序则保留后仍升序）
+	ms.sorted = true
+	var prevTs time.Time
+	for _, entry := range kept {
+		if entry.Timestamp.Before(prevTs) {
+			ms.sorted = false
+			break
+		}
+		prevTs = entry.Timestamp
 	}
 
-	// 更新头部和计数
-	ms.head = newHead
-	ms.count = newCount
+	// 统计按保留条目重算（清理是低频操作，全量重算成本可接受）
+	ms.usedBytes = 0
+	ms.errCount = 0
+	ms.totalDuration = 0
+	ms.streamingCount = 0
+	ms.streamingChunks = 0
+	ms.maxChunkCount = 0
+	for _, entry := range kept {
+		if entry.StorageBytes == 0 {
+			entry.StorageBytes = entry.storageBytes()
+		}
+		ms.addStatsLocked(entry)
+	}
 
 	return nil
 }
@@ -320,12 +476,16 @@ func (ms *MemoryStorage) Cleanup(before time.Time) error {
 //   - start_time: 开始时间过滤（大于等于指定时间）
 //   - end_time: 结束时间过滤（小于等于指定时间）
 //   - client_ip: 客户端IP地址包含匹配（支持模糊匹配）
+//   - host: 域名包含匹配（支持模糊匹配）
 //   - process_name: 进程名称包含匹配（支持模糊匹配）
 //   - process_id: 进程ID精确匹配
 //   - process_status: 进程状态精确匹配（running/completed/failed/error）
+//   - service_name: 服务标识精确匹配（与数据库存储保持一致）
 //   - has_error: 错误状态过滤（true表示有错误，含error级日志/error字段非空/状态码>=500；false表示无错误）
 //   - min_duration: 最小持续时间过滤（大于等于指定时长）
 //   - max_duration: 最大持续时间过滤（小于等于指定时长）
+//   - is_streaming: 流式请求过滤（true/false 字符串）
+//   - streaming_status: 流式状态过滤（active/inactive 字符串）
 func (ms *MemoryStorage) filterEntry(entry *LogEntry, filters map[string]interface{}) bool {
 	for key, value := range filters {
 		switch key {
@@ -442,164 +602,159 @@ func (ms *MemoryStorage) filterEntry(entry *LogEntry, filters map[string]interfa
 }
 
 // containsKeyword 检查日志条目是否包含关键词
+// keyword 应为调用方小写归一化后的值；匹配采用 ASCII 大小写折叠，
+// 全程不分配内存（此前实现会对每个字段做 ToLower 拷贝，1MB 正文即 1MB 分配）
 func (ms *MemoryStorage) containsKeyword(entry *LogEntry, keyword string) bool {
 	// 检查进程名称
-	if strings.Contains(strings.ToLower(entry.ProcessName), strings.ToLower(keyword)) {
+	if containsFold(entry.ProcessName, keyword) {
 		return true
 	}
 
 	// 检查URL
-	if strings.Contains(strings.ToLower(entry.URL), strings.ToLower(keyword)) {
+	if containsFold(entry.URL, keyword) {
 		return true
 	}
 
 	// 检查请求体
-	if strings.Contains(strings.ToLower(entry.RequestBody), strings.ToLower(keyword)) {
+	if containsFold(entry.RequestBody, keyword) {
 		return true
 	}
 
 	// 检查响应体
-	if strings.Contains(strings.ToLower(entry.ResponseBody), strings.ToLower(keyword)) {
+	if containsFold(entry.ResponseBody, keyword) {
 		return true
 	}
 
 	// 检查错误信息
-	if strings.Contains(strings.ToLower(entry.Error), strings.ToLower(keyword)) {
+	if containsFold(entry.Error, keyword) {
 		return true
 	}
 
 	// 检查请求头
 	for _, value := range entry.RequestHeaders {
-		if strings.Contains(strings.ToLower(value), strings.ToLower(keyword)) {
+		if containsFold(value, keyword) {
 			return true
 		}
 	}
 
 	// 检查响应头
 	for _, value := range entry.ResponseHeaders {
-		if strings.Contains(strings.ToLower(value), strings.ToLower(keyword)) {
+		if containsFold(value, keyword) {
 			return true
 		}
 	}
 
 	// 检查用户代理
-	if strings.Contains(strings.ToLower(entry.UserAgent), strings.ToLower(keyword)) {
+	if containsFold(entry.UserAgent, keyword) {
 		return true
 	}
 
 	// 检查域名（与文件/数据库存储保持一致）
-	if strings.Contains(strings.ToLower(entry.Host), strings.ToLower(keyword)) {
+	if containsFold(entry.Host, keyword) {
 		return true
 	}
 
 	return false
 }
 
+// containsFold 不区分 ASCII 大小写的子串匹配，全程零内存分配。
+// ASCII 字母按大小写折叠比较；多字节 UTF-8 序列（中文等）逐字节同值比较，
+// 语义与 strings.Contains 一致（Go 的 ToLower 对这些字符本就是恒等变换）
+//
+// 参数：
+//   - s: 待搜索文本
+//   - sub: 子串（建议调用方先做一次 ToLower 归一化）
+//
+// 返回值：
+//   - bool: 包含返回 true
+//
+// 异常：不触发 panic
+// 使用示例：
+//
+//	if containsFold(entry.URL, strings.ToLower(keyword)) { ... }
+func containsFold(s, sub string) bool {
+	if sub == "" {
+		return true
+	}
+	if len(sub) > len(s) {
+		return false
+	}
+
+	// 快路径：区分大小写直接命中（绝大多数请求体本身已含目标形态）
+	if strings.Contains(s, sub) {
+		return true
+	}
+
+	n := len(s)
+	m := len(sub)
+	for i := 0; i+m <= n; i++ {
+		if !asciiFoldEqual(s[i], sub[0]) {
+			continue
+		}
+		match := true
+		for j := 1; j < m; j++ {
+			if !asciiFoldEqual(s[i+j], sub[j]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// asciiFoldEqual 比较两个 ASCII 字节是否大小写等价；非 ASCII 字节按原值比较
+func asciiFoldEqual(a, b byte) bool {
+	if a == b {
+		return true
+	}
+	if 'A' <= a && a <= 'Z' {
+		a += 'a' - 'A'
+	}
+	if 'A' <= b && b <= 'Z' {
+		b += 'a' - 'A'
+	}
+	return a == b
+}
+
 // GetStats 获取存储统计信息
+// 统计在 Save 路径增量维护，本方法 O(1) 返回，不再遍历条目做 json.Marshal
 func (ms *MemoryStorage) GetStats() (map[string]interface{}, error) {
 	ms.mutex.RLock()
 	defer ms.mutex.RUnlock()
 
-	// 计算存储大小（精确计算，与单个条目计算逻辑保持一致）
-	var storageSize int64
-	var errorCount int
-	var totalDuration time.Duration
-	var streamingRequestCount int
-	var totalStreamingChunks int
-	var maxStreamingChunks int
-	var validEntryCount int
-
-	for _, entry := range ms.entries {
-		if entry == nil {
-			continue
-		}
-
-		validEntryCount++
-
-		// 使用与CalculateStorageSize相同的计算逻辑
-		entrySize := int64(len(entry.ID) + len(entry.URL) + len(entry.Method) +
-			len(entry.RequestBody) + len(entry.ResponseBody) + len(entry.Error) +
-			len(entry.UserAgent) + len(entry.ClientIP))
-
-		// 计算请求头大小
-		for key, value := range entry.RequestHeaders {
-			entrySize += int64(len(key) + len(value))
-		}
-
-		// 计算响应头大小
-		for key, value := range entry.ResponseHeaders {
-			entrySize += int64(len(key) + len(value))
-		}
-
-		// 计算查询参数大小
-		for key, value := range entry.QueryParams {
-			entrySize += int64(len(key) + len(value))
-		}
-
-		// 计算会话数据大小（JSON格式）
-		if entry.SessionData != nil {
-			if sessionData, err := json.Marshal(entry.SessionData); err == nil {
-				entrySize += int64(len(sessionData))
-			}
-		}
-
-		// 计算Logger日志大小
-		for _, log := range entry.LoggerLogs {
-			entrySize += int64(len(log.Message))
-			if log.Fields != nil {
-				if fieldsData, err := json.Marshal(log.Fields); err == nil {
-					entrySize += int64(len(fieldsData))
-				}
-			}
-		}
-
-		storageSize += entrySize
-
-		// 统计错误信息
-		if entry.Error != "" {
-			errorCount++
-		}
-		totalDuration += entry.Duration
-
-		// 统计流式请求信息
-		if entry.IsStreamingResponse {
-			streamingRequestCount++
-			totalStreamingChunks += entry.StreamingChunks
-			if entry.StreamingChunks > maxStreamingChunks {
-				maxStreamingChunks = entry.StreamingChunks
-			}
-		}
-	}
-
+	count := ms.count
 	stats := map[string]interface{}{
-		"total_requests": validEntryCount, // 总请求数
+		"total_requests": count,
 		"max_size":       ms.maxSize,
 		"storage_type":   "memory",
+		"storage_size":   formatStorageSize(ms.usedBytes),
+		"used_bytes":     ms.usedBytes,
+		"memory_budget":  ms.memoryBudget,
 	}
 
-	// 转换为KB
-	stats["storage_size"] = fmt.Sprintf("%.2f KB", float64(storageSize)/1024)
-
-	// 计算平均响应时间
-	if validEntryCount > 0 {
-		avgDuration := totalDuration / time.Duration(validEntryCount)
+	// 计算平均响应时间与错误率
+	if count > 0 {
+		avgDuration := ms.totalDuration / time.Duration(count)
 		stats["avg_duration_ms"] = float64(avgDuration.Nanoseconds()) / 1000000.0
-		stats["error_rate"] = float64(errorCount) / float64(validEntryCount)
-		stats["error_rate_percent"] = float64(errorCount) / float64(validEntryCount) * 100
-		stats["error_count"] = errorCount
+		stats["error_rate"] = float64(ms.errCount) / float64(count)
+		stats["error_rate_percent"] = float64(ms.errCount) / float64(count) * 100
+		stats["error_count"] = ms.errCount
 	}
 
 	// 添加流式请求统计信息
-	stats["streaming_request_count"] = streamingRequestCount
-	if validEntryCount > 0 {
-		stats["streaming_request_rate"] = float64(streamingRequestCount) / float64(validEntryCount)
+	stats["streaming_request_count"] = ms.streamingCount
+	if count > 0 {
+		stats["streaming_request_rate"] = float64(ms.streamingCount) / float64(count)
 	} else {
 		stats["streaming_request_rate"] = 0
 	}
-	stats["total_streaming_chunks"] = totalStreamingChunks
-	if streamingRequestCount > 0 {
-		stats["avg_streaming_chunks"] = float64(totalStreamingChunks) / float64(streamingRequestCount)
-		stats["max_streaming_chunks"] = maxStreamingChunks
+	stats["total_streaming_chunks"] = ms.streamingChunks
+	if ms.streamingCount > 0 {
+		stats["avg_streaming_chunks"] = float64(ms.streamingChunks) / float64(ms.streamingCount)
+		stats["max_streaming_chunks"] = ms.maxChunkCount
 	} else {
 		stats["avg_streaming_chunks"] = 0
 		stats["max_streaming_chunks"] = 0
@@ -613,15 +768,20 @@ func (ms *MemoryStorage) Clear() error {
 	ms.mutex.Lock()
 	defer ms.mutex.Unlock()
 
-	// 清空环形缓冲区
-	for i := 0; i < ms.maxSize; i++ {
-		ms.entries[i] = nil
-	}
-
-	// 重置索引和计数器
+	// 清空环形缓冲区与下标
+	ms.buf = make([]*LogEntry, len(ms.buf))
 	ms.index = make(map[string]int)
 	ms.head = 0
 	ms.count = 0
+	ms.sorted = true
+
+	// 重置增量统计
+	ms.usedBytes = 0
+	ms.errCount = 0
+	ms.totalDuration = 0
+	ms.streamingCount = 0
+	ms.streamingChunks = 0
+	ms.maxChunkCount = 0
 
 	return nil
 }
@@ -631,17 +791,11 @@ func (ms *MemoryStorage) GetRecent(count int) ([]*LogEntry, error) {
 	ms.mutex.RLock()
 	defer ms.mutex.RUnlock()
 
-	// 收集所有有效的日志条目
+	// 按时间倒序收集（缓冲区倒序即时间倒序）
 	var allEntries []*LogEntry
-	for _, entry := range ms.entries {
-		if entry != nil {
-			allEntries = append(allEntries, entry)
-		}
-	}
-
-	// 按时间倒序排序
-	sort.Slice(allEntries, func(i, j int) bool {
-		return allEntries[i].Timestamp.After(allEntries[j].Timestamp)
+	ms.eachReverseLocked(func(entry *LogEntry) bool {
+		allEntries = append(allEntries, entry)
+		return true
 	})
 
 	// 限制返回数量
@@ -659,16 +813,12 @@ func (ms *MemoryStorage) GetByTimeRange(startTime, endTime time.Time) ([]*LogEnt
 	defer ms.mutex.RUnlock()
 
 	var results []*LogEntry
-	for _, entry := range ms.entries {
-		if entry != nil && (entry.Timestamp.Equal(startTime) || entry.Timestamp.After(startTime)) &&
+	ms.eachReverseLocked(func(entry *LogEntry) bool {
+		if (entry.Timestamp.Equal(startTime) || entry.Timestamp.After(startTime)) &&
 			(entry.Timestamp.Equal(endTime) || entry.Timestamp.Before(endTime)) {
 			results = append(results, entry)
 		}
-	}
-
-	// 按时间倒序排序
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Timestamp.After(results[j].Timestamp)
+		return true
 	})
 
 	return results, nil
@@ -680,12 +830,10 @@ func (ms *MemoryStorage) GetMethods() (map[string]int, error) {
 	defer ms.mutex.RUnlock()
 
 	methods := make(map[string]int)
-	for _, entry := range ms.entries {
-		if entry == nil {
-			continue
-		}
+	ms.eachReverseLocked(func(entry *LogEntry) bool {
 		methods[entry.Method]++
-	}
+		return true
+	})
 
 	return methods, nil
 }
@@ -696,12 +844,10 @@ func (ms *MemoryStorage) GetStatusCodes() (map[int]int, error) {
 	defer ms.mutex.RUnlock()
 
 	statusCodes := make(map[int]int)
-	for _, entry := range ms.entries {
-		if entry == nil {
-			continue
-		}
+	ms.eachReverseLocked(func(entry *LogEntry) bool {
 		statusCodes[entry.StatusCode]++
-	}
+		return true
+	})
 
 	return statusCodes, nil
 }
@@ -712,12 +858,10 @@ func (ms *MemoryStorage) GetServices() (map[string]int, error) {
 	defer ms.mutex.RUnlock()
 
 	services := make(map[string]int)
-	for _, entry := range ms.entries {
-		if entry == nil {
-			continue
-		}
+	ms.eachReverseLocked(func(entry *LogEntry) bool {
 		services[entry.ServiceName]++
-	}
+		return true
+	})
 
 	return services, nil
 }
@@ -727,9 +871,13 @@ func (ms *MemoryStorage) ExportAll() ([]*LogEntry, error) {
 	ms.mutex.RLock()
 	defer ms.mutex.RUnlock()
 
-	// 创建副本
-	entries := make([]*LogEntry, len(ms.entries))
-	copy(entries, ms.entries)
+	// 创建副本（只含有效条目）
+	entries := make([]*LogEntry, 0, ms.count)
+	for i := 0; i < len(ms.buf); i++ {
+		if entry := ms.buf[i]; entry != nil {
+			entries = append(entries, entry)
+		}
+	}
 
 	return entries, nil
 }
@@ -740,35 +888,47 @@ func (ms *MemoryStorage) ImportEntries(entries []*LogEntry) error {
 	defer ms.mutex.Unlock()
 
 	for _, entry := range entries {
-		// 检查是否已存在相同ID的条目
+		if entry == nil {
+			continue
+		}
+		if entry.StorageBytes == 0 {
+			entry.StorageBytes = entry.storageBytes()
+		}
+
+		// 有序性追踪（与 Save 口径一致）
+		prevNewest := ms.newestLocked()
+		ms.trackOrderLocked(prevNewest, entry)
+
+		// 已存在相同ID的条目：跳过
 		if _, exists := ms.index[entry.ID]; exists {
 			continue
 		}
 
-		// 计算要插入的位置
-		insertPos := ms.head
-
-		// 如果缓冲区已满，需要覆盖最旧的条目
-		if ms.count >= ms.maxSize {
-			// 获取要被覆盖的旧条目ID
-			oldEntry := ms.entries[insertPos]
-			if oldEntry != nil {
-				// 从索引中删除旧条目
-				delete(ms.index, oldEntry.ID)
+		// 条数上限已满：覆盖 head 位置的最旧条目
+		if ms.maxSize > 0 && ms.count >= ms.maxSize {
+			if old := ms.buf[ms.head]; old != nil {
+				delete(ms.index, old.ID)
+				ms.removeStatsLocked(old)
 			}
-		} else {
-			// 缓冲区未满，增加计数
-			ms.count++
+			ms.buf[ms.head] = entry
+			ms.index[entry.ID] = ms.head
+			ms.head = (ms.head + 1) % len(ms.buf)
+			ms.addStatsLocked(entry)
+			continue
 		}
 
-		// 插入新条目
-		ms.entries[insertPos] = entry
-		ms.index[entry.ID] = insertPos
-
-		// 更新head指针，指向下一个要插入的位置
-		ms.head = (ms.head + 1) % ms.maxSize
+		// 容量维度写满：先扩容再插入
+		if ms.count == len(ms.buf) {
+			ms.growLocked()
+		}
+		pos := (ms.head + ms.count) % len(ms.buf)
+		ms.buf[pos] = entry
+		ms.index[entry.ID] = pos
+		ms.count++
+		ms.addStatsLocked(entry)
 	}
 
+	ms.enforceMemoryBudgetLocked()
 	return nil
 }
 

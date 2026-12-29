@@ -272,6 +272,9 @@ func (c *Controller) indexHandler(ctx *gin.Context) {
 
 	// 根据是否有搜索关键词选择不同的查询方式
 	if keyword != "" {
+		// 关键词搜索默认限定时间窗：正文扫描不随日志总量线性变慢；
+		// 调用方显式传了 start_time/end_time 时以传入范围为准
+		c.applySearchDefaultWindow(filters)
 		// 执行搜索，同时应用筛选条件
 		entries, total, err = c.debugger.GetStorage().Search(keyword, page, pageSize, filters)
 	} else {
@@ -287,10 +290,11 @@ func (c *Controller) indexHandler(ctx *gin.Context) {
 	// 计算分页信息
 	pagination := c.calculatePagination(page, pageSize, total)
 
-	// 获取统计信息（始终显示，不受搜索模式影响）
-	stats, _ := c.debugger.GetStorage().GetStats()
+	// 获取统计信息（缓存窗口内复用，不再每次全量聚合）
+	stats, _, _ := c.debugger.CachedStats()
 
-	// 计算每个日志条目的存储大小
+	// 列表不加载正文：条目大小优先取保存时统计的 StorageBytes，
+	// 仅历史数据（无该字段）回退到按完整条目重算
 	c.calculateEntriesStorageSize(entries)
 
 	// 回填派生严重度字段（兼容历史数据）
@@ -428,6 +432,9 @@ func (c *Controller) searchAPIHandler(ctx *gin.Context) {
 
 	// 获取过滤参数
 	filters := c.parseFilters(ctx)
+
+	// 关键词搜索默认限定时间窗（与列表页搜索口径一致）
+	c.applySearchDefaultWindow(filters)
 
 	entries, total, err := c.debugger.GetStorage().Search(keyword, page, pageSize, filters)
 	if err != nil {
@@ -660,21 +667,32 @@ func findMainLogFiles(logPath string) ([]string, error) {
 	return uniqueLogFiles, nil
 }
 
-// statsAPIHandler 统计信息API处理器
-func (c *Controller) statsAPIHandler(ctx *gin.Context) {
-	stats, err := c.debugger.GetStorage().GetStats()
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, gin.H{
-			"error": "获取统计信息失败: " + err.Error(),
-		})
+// applySearchDefaultWindow 关键词搜索未显式传时间范围时，按 SearchDefaultWindow 限定起点。
+// 窗口配置 <0（不限定）或已传 start_time/end_time 时不做任何修改；
+// 经 New 构造的实例 0 已归一化为默认 24h，本分支的 <=0 判断仅用于防御绕过 New 的直接构造
+// 参数：
+//   - filters: parseFilters 的产物，可能被追加 start_time 键
+//
+// 返回值：无
+// 异常：不触发 panic
+func (c *Controller) applySearchDefaultWindow(filters map[string]interface{}) {
+	if _, ok := filters["start_time"]; ok {
 		return
 	}
+	if _, ok := filters["end_time"]; ok {
+		return
+	}
+	window := c.debugger.GetConfig().SearchDefaultWindow
+	if window <= 0 {
+		return
+	}
+	filters["start_time"] = time.Now().Add(-window)
+}
 
-	// 获取HTTP方法统计
-	methods, _ := c.debugger.GetStorage().GetMethods()
-
-	// 获取状态码统计
-	statusCodes, _ := c.debugger.GetStorage().GetStatusCodes()
+// statsAPIHandler 统计信息API处理器
+func (c *Controller) statsAPIHandler(ctx *gin.Context) {
+	// 统计走缓存窗口，避免前端轮询时每次都对存储做全量聚合
+	stats, methods, statusCodes := c.debugger.CachedStats()
 
 	ctx.JSON(http.StatusOK, gin.H{
 		"stats":       stats,
@@ -1103,9 +1121,14 @@ func (c *Controller) GetDebugger() *Debugger {
 }
 
 // calculateEntriesStorageSize 计算日志条目列表的存储大小
-// 遍历所有日志条目，为每个条目计算并设置StorageSize字段
+// 列表不加载正文（文件/数据库存储的列表条目不含 body），条目大小优先取
+// 保存时统计的 StorageBytes；历史数据无该字段时回退到按完整条目重算
 func (c *Controller) calculateEntriesStorageSize(entries []*LogEntry) {
 	for _, entry := range entries {
+		if entry.StorageBytes > 0 {
+			entry.StorageSize = formatStorageSize(entry.StorageBytes)
+			continue
+		}
 		entry.StorageSize = entry.CalculateStorageSize()
 	}
 }
