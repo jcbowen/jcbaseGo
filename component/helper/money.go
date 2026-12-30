@@ -3,6 +3,7 @@ package helper
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 )
@@ -16,26 +17,49 @@ func Money(input interface{}) *MoneyHelper {
 	return (&MoneyHelper{}).SetAmount(input)
 }
 
-// SetAmount 设置金额，接受不同格式的输入
+// SetAmount 设置金额。int64 的单位为厘，字符串和 float64 的单位为元，不足一厘的部分向零截断。
 func (m *MoneyHelper) SetAmount(value interface{}) *MoneyHelper {
 	if m.err != nil {
 		return m
 	}
+	var yuan string
 	switch v := value.(type) {
 	case int64:
 		m.Amount = v
+		return m
 	case float64:
-		m.Amount = int64(v * 1000)
+		yuan = strconv.FormatFloat(v, 'f', -1, 64)
 	case string:
-		amountInYuan, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		if err != nil {
-			m.err = errors.New("invalid amount")
-			return m
-		}
-		m.Amount = int64(amountInYuan * 1000)
+		yuan = strings.TrimSpace(v)
 	default:
 		m.err = errors.New("unsupported type")
+		return m
 	}
+
+	// 保持原有的数字格式限制，避免把 1/2 等分数字符串也当作金额。
+	n, err := strconv.ParseFloat(yuan, 64)
+	if err != nil {
+		m.err = errors.New("invalid amount")
+		return m
+	}
+	if n == 0 {
+		m.Amount = 0
+		return m
+	}
+
+	// 直接从原文精确换算，避免 2.01 * 1000 因浮点误差被截断为 2009 厘。
+	amount, ok := new(big.Rat).SetString(yuan)
+	if !ok {
+		m.err = errors.New("invalid amount")
+		return m
+	}
+	li := new(big.Int).Mul(amount.Num(), big.NewInt(1000))
+	li.Quo(li, amount.Denom())
+	if !li.IsInt64() {
+		m.err = errors.New("amount out of range")
+		return m
+	}
+	m.Amount = li.Int64()
 	return m
 }
 
