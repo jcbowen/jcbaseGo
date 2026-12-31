@@ -9,6 +9,10 @@ linters:
     - nilerr
     - unconvert
     - wastedassign
+  exclusions:
+    paths:
+      # test/ 是手动试验场（草稿脚本、接口调试），非正式代码，豁免 lint
+      - ^test/
   settings:
     govet:
       # inline 分析器要求把 reflect.Ptr 等包级常量替换为字面量，属于噪声
@@ -25,6 +29,10 @@ linters:
         - (*archive/zip.Writer).Close
         - os.Remove
         - os.RemoveAll
+        # 接口形式豁免对"静态类型为具体结构体"的调用不生效，自定义存储类型需逐个列出
+        - (*github.com/jcbowen/jcbaseGo/component/debugger.FileStorage).Close
+        - (*github.com/jcbowen/jcbaseGo/component/debugger.DatabaseStorage).Close
+        - (*github.com/jcbowen/jcbaseGo/component/debugger.MemoryStorage).Close
 
 formatters:
   enable:

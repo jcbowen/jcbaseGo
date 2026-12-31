@@ -612,8 +612,10 @@ func (fs *FileStorage) rewriteSegmentIdxLocked(seg string) {
 	}
 	w := bufio.NewWriter(f)
 	for _, line := range lines {
-		w.Write(line)
-		w.WriteByte('\n')
+		// 写入失败时 bufio 记录粘性错误，由下方 Flush 统一收口
+		if _, err := w.Write(append(line, '\n')); err != nil {
+			break
+		}
 	}
 	if err := w.Flush(); err == nil {
 		f.Close()
@@ -1393,7 +1395,7 @@ func (fs *FileStorage) recoverSegment(seg string) error {
 	if err != nil {
 		// 正文缺失，索引无意义：删除残留索引
 		os.Remove(indexPath)
-		return nil
+		return nil //nolint:nilerr // 正文缺失属正常场景（从未写入或整段已被清理），该段无数据可恢复，不算恢复失败
 	}
 
 	// 读取索引行
@@ -1508,8 +1510,10 @@ func (fs *FileStorage) writeIdxFile(path string, entries []*fileIndexEntry) erro
 		if err != nil {
 			continue
 		}
-		w.Write(line)
-		w.WriteByte('\n')
+		// 写入失败时 bufio 记录粘性错误，由下方 Flush 统一返回
+		if _, err := w.Write(append(line, '\n')); err != nil {
+			break
+		}
 	}
 	if err := w.Flush(); err != nil {
 		f.Close()
