@@ -243,7 +243,8 @@ import (
 )
 
 func main() {
-    // 创建货币对象
+    // 字符串和 float64 按元换算，int64 直接表示厘。换算时不足一厘的部分向零截断。
+    fmt.Println(helper.Money("2.01").Equals(helper.Money(int64(2010)))) // true
     money1 := helper.Money("100.50")  // 100.50元
     money2 := helper.Money(50.25)     // 50.25元
 
