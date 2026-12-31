@@ -183,14 +183,24 @@ func TestTrajectoryValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("取图后瞬间提交（时间熵）", func(t *testing.T) {
-		// 不回拨签发时间，模拟取图后立即校验的脚本行为
+	t.Run("取图后间隔小于阈值（时间熵）", func(t *testing.T) {
+		// 不依赖真实时钟间隔：Windows 上 Go 的单调时钟约 0.5~15.6ms 一个 tick，
+		// 真实「取图后立即提交」可能因 Since=0 被时钟容忍逻辑放行（见 TestTimeEntropyClockNotMonotonic）。
+		// 改为回拨签发时间构造确定的 50ms 间隔（保留单调时钟读数，Since 恒为 50ms），
+		// 小于默认 500ms 阈值应确定性判为时间熵违规
 		ch, err := m.Generate("1.2.3.4")
 		if err != nil {
 			t.Fatalf("取图失败: %v", err)
 		}
+		s := m.store.(*memoryStore)
+		s.mu.Lock()
+		entry := s.captchas[ch.ID]
+		entry.IssuedAt = entry.IssuedAt.Add(-50 * time.Millisecond)
+		s.captchas[ch.ID] = entry
+		s.mu.Unlock()
+
 		if _, err := m.Verify("1.2.3.4", ch.ID, ch.AnswerX, humanTrajectory(ch.AnswerX)); !errors.Is(err, ErrMismatch) {
-			t.Fatalf("取图后瞬间提交应返回 ErrMismatch，实际: %v", err)
+			t.Fatalf("间隔小于 MinVerifyInterval 应返回 ErrMismatch，实际: %v", err)
 		}
 	})
 }
