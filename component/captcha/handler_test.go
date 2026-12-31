@@ -18,11 +18,12 @@ import (
 //
 // 参数：
 //   - t: 测试对象
+//   - opts: 处理器附加选项（如 WithBindKeyFunc），默认附带 WithDebugAnswer(true)
 //
 // 返回值：
 //   - *gin.Engine: 路由引擎
 //   - *Manager: 管理器（供用例直接取图/消费票据）
-func newTestRouter(t *testing.T) (*gin.Engine, *Manager) {
+func newTestRouter(t *testing.T, opts ...HandlerOption) (*gin.Engine, *Manager) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -30,7 +31,7 @@ func newTestRouter(t *testing.T) (*gin.Engine, *Manager) {
 	t.Cleanup(m.Close)
 
 	r := gin.New()
-	h := NewHandlers(m, WithDebugAnswer(true))
+	h := NewHandlers(m, append([]HandlerOption{WithDebugAnswer(true)}, opts...)...)
 	h.RegisterRoutes(r.Group("/auth"))
 	return r, m
 }
@@ -60,8 +61,9 @@ func doRequest(r *gin.Engine, method, path, body string) *httptest.ResponseRecor
 //
 // 返回值：
 //   - int: 业务响应码
+//   - string: 业务消息（偶发失败诊断的关键信息）
 //   - map: data 字段内容
-func decodeBody(t *testing.T, w *httptest.ResponseRecorder) (int, map[string]any) {
+func decodeBody(t *testing.T, w *httptest.ResponseRecorder) (int, string, map[string]any) {
 	t.Helper()
 	var resp struct {
 		Code    int            `json:"code"`
@@ -71,7 +73,7 @@ func decodeBody(t *testing.T, w *httptest.ResponseRecorder) (int, map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("响应解析失败: %v body=%s", err, w.Body.String())
 	}
-	return resp.Code, resp.Data
+	return resp.Code, resp.Message, resp.Data
 }
 
 // TestHandlersGetAndVerifyFlow 覆盖取图 →（调试答案）校验 → 票据消费的完整 HTTP 链路
@@ -83,9 +85,9 @@ func TestHandlersGetAndVerifyFlow(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("取图状态码异常: %d", w.Code)
 	}
-	code, data := decodeBody(t, w)
+	code, message, data := decodeBody(t, w)
 	if code != errcode.Success {
-		t.Fatalf("取图业务码异常: code=%d msg=%s", code, data["message"])
+		t.Fatalf("取图业务码异常: code=%d message=%q body=%s", code, message, w.Body.String())
 	}
 	captchaID, _ := data["captcha_id"].(string)
 	answerX, ok := data["debug_move_x"].(float64)
@@ -110,13 +112,13 @@ func TestHandlersGetAndVerifyFlow(t *testing.T) {
 		"trajectory": humanTrajectory(moveX),
 	})
 	w = doRequest(r, http.MethodPost, "/auth/captcha/verify", string(payload))
-	code, data = decodeBody(t, w)
+	code, message, data = decodeBody(t, w)
 	if code != errcode.Success {
-		t.Fatalf("校验业务码异常: code=%d", code)
+		t.Fatalf("校验业务码异常: code=%d message=%q body=%s", code, message, w.Body.String())
 	}
 	ticket, _ := data["ticket"].(string)
 	if ticket == "" {
-		t.Fatal("校验通过应返回 ticket")
+		t.Fatalf("校验通过应返回 ticket: code=%d message=%q body=%s", code, message, w.Body.String())
 	}
 	if !m.ConsumeTicket("192.0.2.1", ticket) {
 		t.Fatal("签发 IP 应能消费票据")
@@ -124,9 +126,9 @@ func TestHandlersGetAndVerifyFlow(t *testing.T) {
 
 	// 二次校验：验证码已消费，应返回 400
 	w = doRequest(r, http.MethodPost, "/auth/captcha/verify", string(payload))
-	code, _ = decodeBody(t, w)
+	code, message, _ = decodeBody(t, w)
 	if code != errcode.BadRequest {
-		t.Fatalf("二次校验应返回 400，实际: %d", code)
+		t.Fatalf("二次校验应返回 400，实际: code=%d message=%q", code, message)
 	}
 }
 
@@ -136,16 +138,16 @@ func TestHandlersVerifyParams(t *testing.T) {
 
 	// 缺少必填的 captcha_id
 	w := doRequest(r, http.MethodPost, "/auth/captcha/verify", `{"move_x":10}`)
-	code, _ := decodeBody(t, w)
+	code, _, _ := decodeBody(t, w)
 	if code != errcode.BadRequest {
-		t.Fatalf("缺少 captcha_id 应返回 400，实际: %d", code)
+		t.Fatalf("缺少 captcha_id 应返回 400，实际: code=%d body=%s", code, w.Body.String())
 	}
 
 	// 不存在的验证码
 	w = doRequest(r, http.MethodPost, "/auth/captcha/verify", `{"captcha_id":"not-exist","move_x":10}`)
-	code, _ = decodeBody(t, w)
+	code, _, _ = decodeBody(t, w)
 	if code != errcode.BadRequest {
-		t.Fatalf("验证码不存在应返回 400，实际: %d", code)
+		t.Fatalf("验证码不存在应返回 400，实际: code=%d body=%s", code, w.Body.String())
 	}
 }
 
@@ -187,31 +189,28 @@ func TestRateLimitCodeMapping(t *testing.T) {
 
 // TestHandlersBindKeyFunc 覆盖 WithBindKeyFunc 选项：取图、校验与票据消费均使用自定义绑定键
 func TestHandlersBindKeyFunc(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	m := NewManager(WithConfig(Config{MinVerifyInterval: time.Nanosecond}))
-	t.Cleanup(m.Close)
+	r, m := newTestRouter(t, WithBindKeyFunc(func(c *gin.Context) string {
+		return c.GetHeader("X-Device-Id")
+	}))
 
-	r := gin.New()
-	h := NewHandlers(m, WithDebugAnswer(true),
-		WithBindKeyFunc(func(c *gin.Context) string { return c.GetHeader("X-Device-Id") }))
-	h.RegisterRoutes(r.Group("/auth"))
-
-	// 用同一设备标识取图并校验（返回调试答案）
-	doDevice := func(method, path, body string) (*httptest.ResponseRecorder, map[string]any) {
+	// 用同一设备标识发起请求（返回调试答案），并透出完整诊断便于排查偶发失败
+	doDevice := func(method, path, body string) (int, string, map[string]any) {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Device-Id", "device-001")
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		_, data := decodeBody(t, w)
-		return w, data
+		return decodeBody(t, w)
 	}
 
-	_, data := doDevice(http.MethodGet, "/auth/captcha", "")
+	code, message, data := doDevice(http.MethodGet, "/auth/captcha", "")
+	if code != errcode.Success {
+		t.Fatalf("取图业务码异常: code=%d message=%q data=%v", code, message, data)
+	}
 	captchaID, _ := data["captcha_id"].(string)
 	answerX, ok := data["debug_move_x"].(float64)
 	if captchaID == "" || !ok {
-		t.Fatalf("取图响应异常: %v", data)
+		t.Fatalf("取图响应缺少 captcha_id/debug_move_x: code=%d message=%q data=%v", code, message, data)
 	}
 
 	moveX := int(answerX)
@@ -220,10 +219,10 @@ func TestHandlersBindKeyFunc(t *testing.T) {
 		"move_x":     moveX,
 		"trajectory": humanTrajectory(moveX),
 	})
-	_, data = doDevice(http.MethodPost, "/auth/captcha/verify", string(payload))
+	code, message, data = doDevice(http.MethodPost, "/auth/captcha/verify", string(payload))
 	ticket, _ := data["ticket"].(string)
 	if ticket == "" {
-		t.Fatalf("校验应返回 ticket: %v", data)
+		t.Fatalf("校验应返回 ticket: code=%d message=%q data=%v", code, message, data)
 	}
 
 	// 票据应绑定到设备标识而非 IP：设备一致可消费，IP 无法消费
@@ -232,5 +231,90 @@ func TestHandlersBindKeyFunc(t *testing.T) {
 	}
 	if !m.ConsumeTicket("device-001", ticket) {
 		t.Fatal("同一设备标识应能消费票据")
+	}
+}
+
+// TestHandlersVerifyStress 压力复现测试：多轮完整走「取图 →（调试答案）校验 → 票据消费」链路，
+// 覆盖默认 IP 绑定键与自定义设备绑定键两种模式。用于捕获仅在特定平台/时序下偶发的校验失败；
+// 任一环节失败即输出业务码、消息与完整响应体，保证 CI 日志可直接定位错误分支
+func TestHandlersVerifyStress(t *testing.T) {
+	const rounds = 20
+
+	cases := []struct {
+		name    string                                                                    // 子测试名
+		opts    []HandlerOption                                                           // 处理器附加选项（绑定键模式）
+		doReq   func(r *gin.Engine, method, path, body string) *httptest.ResponseRecorder // 发请求（带对应绑定键 header）
+		withKey func(ticket string) string                                                // 返回与签发一致的票据消费键
+	}{
+		{
+			name:  "默认IP绑定键",
+			doReq: doRequest,
+			withKey: func(ticket string) string {
+				// httptest.NewRequest 默认 RemoteAddr 即 192.0.2.1，与签发键一致
+				return "192.0.2.1"
+			},
+		},
+		{
+			name: "设备标识绑定键",
+			opts: []HandlerOption{WithBindKeyFunc(func(c *gin.Context) string {
+				return c.GetHeader("X-Device-Id")
+			})},
+			doReq: func(r *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Device-Id", "device-stress")
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, req)
+				return w
+			},
+			withKey: func(ticket string) string {
+				return "device-stress"
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, m := newTestRouter(t, tc.opts...)
+
+			for i := 0; i < rounds; i++ {
+				// 取图
+				w := tc.doReq(r, http.MethodGet, "/auth/captcha", "")
+				code, message, data := decodeBody(t, w)
+				if code != errcode.Success {
+					t.Fatalf("第 %d 轮取图失败: code=%d message=%q body=%s", i+1, code, message, w.Body.String())
+				}
+				captchaID, _ := data["captcha_id"].(string)
+				answerX, ok := data["debug_move_x"].(float64)
+				if captchaID == "" || !ok {
+					t.Fatalf("第 %d 轮取图响应缺少 captcha_id/debug_move_x: data=%v", i+1, data)
+				}
+
+				// 校验（调试答案 + 拟人轨迹）
+				moveX := int(answerX)
+				payload, _ := json.Marshal(map[string]any{
+					"captcha_id": captchaID,
+					"move_x":     moveX,
+					"trajectory": humanTrajectory(moveX),
+				})
+				w = tc.doReq(r, http.MethodPost, "/auth/captcha/verify", string(payload))
+				code, message, data = decodeBody(t, w)
+				if code != errcode.Success {
+					t.Fatalf("第 %d 轮校验失败: code=%d message=%q body=%s payload=%s",
+						i+1, code, message, w.Body.String(), payload)
+				}
+				ticket, _ := data["ticket"].(string)
+				if ticket == "" {
+					t.Fatalf("第 %d 轮校验应返回 ticket: code=%d message=%q body=%s",
+						i+1, code, message, w.Body.String())
+				}
+
+				// 消费票据：签发绑定键应成功
+				key := tc.withKey(ticket)
+				if !m.ConsumeTicket(key, ticket) {
+					t.Fatalf("第 %d 轮票据消费失败: key=%s ticket=%s", i+1, key, ticket)
+				}
+			}
+		})
 	}
 }
