@@ -195,6 +195,31 @@ func TestTrajectoryValidation(t *testing.T) {
 	})
 }
 
+// TestTimeEntropyClockNotMonotonic 覆盖时间熵检查对单调时钟未前进的容忍：
+// Windows 上 Go 的单调时钟为内核 InterruptTime（约 0.5~15.6ms 一个 tick），
+// 取图与校验可能落在同一 tick 使 Since=0；虚拟机时钟回退则使 Since 为负。
+// 两种情况均无法测量真实间隔，应放行而非误判为脚本行为
+func TestTimeEntropyClockNotMonotonic(t *testing.T) {
+	m := newTestManager(t)
+
+	ch, err := m.Generate("1.2.3.4")
+	if err != nil {
+		t.Fatalf("取图失败: %v", err)
+	}
+
+	// 把签发时间拨到未来，模拟单调时钟读数倒退（time.Since 为负）
+	s := m.store.(*memoryStore)
+	s.mu.Lock()
+	entry := s.captchas[ch.ID]
+	entry.IssuedAt = time.Now().Add(time.Second)
+	s.captchas[ch.ID] = entry
+	s.mu.Unlock()
+
+	if _, err := m.Verify("1.2.3.4", ch.ID, ch.AnswerX, humanTrajectory(ch.AnswerX)); err != nil {
+		t.Fatalf("单调时钟未前进（Since<=0）不应判为时间熵违规: %v", err)
+	}
+}
+
 // TestIPBan 覆盖失败累计触发临时封禁，封禁期间取图与校验均被拒绝
 func TestIPBan(t *testing.T) {
 	m := newTestManager(t)

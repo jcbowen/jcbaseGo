@@ -360,8 +360,12 @@ func (m *Manager) Verify(ip, id string, moveX int, traj []TrajectoryPoint) (stri
 		return "", ErrCaptchaExpired
 	}
 
-	// 时间熵：取图后瞬间提交视为脚本行为
-	if time.Since(entry.IssuedAt) < m.cfg.MinVerifyInterval {
+	// 时间熵：取图后瞬间提交视为脚本行为。
+	// elapsed <= 0 表示单调时钟读数未前进——Windows 上 Go 的单调时钟为内核
+	// InterruptTime（约 0.5~15.6ms 才更新一个 tick），快速提交可能与取图落在同一
+	// tick 使 Since 为 0；虚拟机时钟回退则使 Since 为负。此时无法测量真实间隔，
+	// 宁纵勿枉放行（放行窗口最多一个 tick，对默认 500ms 阈值无实际安全意义）
+	if elapsed := time.Since(entry.IssuedAt); elapsed > 0 && elapsed < m.cfg.MinVerifyInterval {
 		m.countFailure(ip)
 		return "", ErrMismatch
 	}

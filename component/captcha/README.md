@@ -130,6 +130,9 @@ captcha.Config{
     GenerateLimitPerMin: 30,              // 单 IP 每分钟取图上限
     VerifyLimitPerMin:   60,              // 单 IP 每分钟校验上限
     MinVerifyInterval:   500 * time.Millisecond, // 取图→校验最小间隔（时间熵）
+                                                 // 注：Windows 上 Go 单调时钟为内核 InterruptTime
+                                                 //（约 0.5~15.6ms 一个 tick），Since<=0（同一 tick
+                                                 // 或时钟回退）时视为无法测量，放行不判时间熵违规
     MinTrajectoryPoints: 6,               // 轨迹最少采样点
     MinDragDuration:     250 * time.Millisecond, // 轨迹最短时长
     MaxDragDuration:     15 * time.Second,       // 轨迹最长时长
