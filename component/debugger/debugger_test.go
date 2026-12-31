@@ -419,6 +419,7 @@ func TestMaxRecordsFileStorage(t *testing.T) {
 	// 创建FileStorage，设置最大记录数为3
 	storage, err := NewFileStorage(tempDir, 3)
 	assert.NoError(t, err)
+	defer storage.Close()
 
 	// 保存4条记录，应该只保留最新的3条
 	for i := 1; i <= 4; i++ {

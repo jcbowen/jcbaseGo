@@ -535,6 +535,11 @@ func (fs *FileStorage) removeEntriesLocked(drop []*fileIndexEntry) {
 			continue
 		}
 		delete(fs.refs, seg)
+		// 防御：当前段不可删除（正在写入，Windows 下也删不掉被打开的文件）；
+		// 残留废弃行不进内存索引，段文件由后续 rotate / 重启恢复路径回收
+		if fs.cur != nil && seg == fs.cur.name {
+			continue
+		}
 		fs.removeSegmentFiles(seg)
 	}
 }
@@ -589,8 +594,35 @@ func dedupIndexEntriesByID(entries []*fileIndexEntry) []*fileIndexEntry {
 	return result
 }
 
+// retryOnFileLock 重试 Windows 瞬时文件锁：文件刚写入后可能被实时扫描（Defender 等）
+// 短暂锁定，立即 rename/remove 会报 "being used by another process"；
+// Unix 上首次即成功，重试无副作用。最多 3 次，间隔 10ms
+//
+// 参数：
+//   - fn: 待重试的文件操作
+//
+// 返回值：
+//   - error: 最终仍失败的原因（重试耗尽后返回最后一次错误）
+func retryOnFileLock(fn func() error) error {
+	var err error
+	for i := 0; i < 3; i++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return err
+}
+
 // rewriteSegmentIdxLocked 按内存索引重写某段的 idx 文件（持锁调用）
+// 当前段跳过：idx 尚在写缓冲中，重写会丢缓冲数据；且 Windows 下当前段 idx 被
+// O_APPEND 写句柄持有，rename 覆盖必失败。当前段残留行由恢复路径
+// dedupIndexEntriesByID 按 ID 后写胜兜底
 func (fs *FileStorage) rewriteSegmentIdxLocked(seg string) {
+	if fs.cur != nil && seg == fs.cur.name {
+		return
+	}
+
 	var lines [][]byte
 	for _, e := range fs.entries {
 		if e.Segment != seg {
@@ -619,8 +651,12 @@ func (fs *FileStorage) rewriteSegmentIdxLocked(seg string) {
 	}
 	if err := w.Flush(); err == nil {
 		f.Close()
-		if err := os.Rename(tmpPath, idxPath); err != nil {
+		// Windows 下目标文件可能被实时扫描瞬时锁定，rename 需重试
+		if err := retryOnFileLock(func() error {
+			return os.Rename(tmpPath, idxPath)
+		}); err != nil {
 			fs.logError("debugger 文件存储：替换索引文件失败: " + err.Error())
+			return
 		}
 		return
 	}
@@ -631,7 +667,9 @@ func (fs *FileStorage) rewriteSegmentIdxLocked(seg string) {
 // removeSegmentFiles 删除段的正文与索引文件
 func (fs *FileStorage) removeSegmentFiles(seg string) {
 	for _, suffix := range []string{".ndjson", ".idx"} {
-		if err := os.Remove(filepath.Join(fs.baseDir, seg+suffix)); err != nil && !os.IsNotExist(err) {
+		path := filepath.Join(fs.baseDir, seg+suffix)
+		// Windows 下刚写入的文件可能被实时扫描瞬时锁定，remove 需重试
+		if err := retryOnFileLock(func() error { return os.Remove(path) }); err != nil && !os.IsNotExist(err) {
 			fs.logError(fmt.Sprintf("debugger 文件存储：删除段文件 %s 失败: %v", seg+suffix, err))
 		}
 	}

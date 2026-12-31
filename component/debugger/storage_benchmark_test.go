@@ -130,6 +130,7 @@ func benchmarkList(b *testing.B, storage Storage, n int) {
 func BenchmarkStorageListFile_1000(b *testing.B) {
 	storage, err := NewFileStorage(b.TempDir(), 0)
 	assert.NoError(b, err)
+	defer storage.Close()
 	benchmarkList(b, storage, 1000)
 }
 
@@ -137,6 +138,7 @@ func BenchmarkStorageListFile_1000(b *testing.B) {
 func BenchmarkStorageListFile_10000(b *testing.B) {
 	storage, err := NewFileStorage(b.TempDir(), 0)
 	assert.NoError(b, err)
+	defer storage.Close()
 	benchmarkList(b, storage, 10000)
 }
 

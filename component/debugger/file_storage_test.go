@@ -20,6 +20,7 @@ func TestFileStorageSearchWithHeaderFilters(t *testing.T) {
 
 	storage, err := NewFileStorage(tempDir, 0)
 	assert.NoError(t, err)
+	defer storage.Close()
 
 	now := time.Now()
 	entries := []*LogEntry{

@@ -149,6 +149,7 @@ func TestMemoryStorageServiceName(t *testing.T) {
 func TestFileStorageServiceName(t *testing.T) {
 	storage, err := NewFileStorage(t.TempDir(), 0)
 	assert.NoError(t, err)
+	defer storage.Close()
 
 	now := time.Now()
 	entries := []*LogEntry{
