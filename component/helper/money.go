@@ -85,16 +85,50 @@ func (m *MoneyHelper) Subtract(other *MoneyHelper) *MoneyHelper {
 	return m
 }
 
-// Multiply 乘法操作
+// ratFromFloat 将 float64 因子还原为精确有理数。
+// 先用 FormatFloat 取最短十进制表示（如 0.1 而非 0.1000000000000000055），
+// 再按该十进制字面量构造有理数，使乘除运算不受浮点表示误差影响。
+// 参数:
+//
+//	f - float64 因子（乘数或除数）
+//
+// 返回:
+//
+//	*big.Rat - 对应的精确有理数；f 为 Inf/NaN 时返回 nil
+//
+// 异常/错误:
+//
+//	无 panic；调用方需判空
+//
+// 使用示例:
+//
+//	r := ratFromFloat(0.29) // 精确表示 29/100
+func ratFromFloat(f float64) *big.Rat {
+	r, _ := new(big.Rat).SetString(strconv.FormatFloat(f, 'f', -1, 64))
+	return r
+}
+
+// Multiply 乘法操作。因子按其最短十进制表示精确参与运算，结果不足一厘的部分向零截断。
 func (m *MoneyHelper) Multiply(factor float64) *MoneyHelper {
 	if m.err != nil {
 		return m
 	}
-	m.Amount = int64(float64(m.Amount) * factor)
+	r := ratFromFloat(factor)
+	if r == nil {
+		m.err = errors.New("invalid factor")
+		return m
+	}
+	li := new(big.Int).Mul(big.NewInt(m.Amount), r.Num())
+	li.Quo(li, r.Denom())
+	if !li.IsInt64() {
+		m.err = errors.New("amount out of range")
+		return m
+	}
+	m.Amount = li.Int64()
 	return m
 }
 
-// Divide 除法操作
+// Divide 除法操作。除数按其最短十进制表示精确参与运算，商不足一厘的部分向零截断。
 func (m *MoneyHelper) Divide(divisor float64) *MoneyHelper {
 	if m.err != nil {
 		return m
@@ -103,7 +137,18 @@ func (m *MoneyHelper) Divide(divisor float64) *MoneyHelper {
 		m.err = errors.New("division by zero")
 		return m
 	}
-	m.Amount = int64(float64(m.Amount) / divisor)
+	r := ratFromFloat(divisor)
+	if r == nil {
+		m.err = errors.New("invalid divisor")
+		return m
+	}
+	li := new(big.Int).Mul(big.NewInt(m.Amount), r.Denom())
+	li.Quo(li, r.Num())
+	if !li.IsInt64() {
+		m.err = errors.New("amount out of range")
+		return m
+	}
+	m.Amount = li.Int64()
 	return m
 }
 

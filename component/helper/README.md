@@ -260,11 +260,11 @@ func main() {
     result = money1.Subtract(helper.Money("20.00"))
     fmt.Printf("减法结果: %s\n", result.FloatString("¥", ""))
 
-    // 乘法
+    // 乘法（因子按其最短十进制表示精确运算，结果不足一厘的部分向零截断）
     result = money1.Multiply(1.1) // 增加10%
     fmt.Printf("乘法结果: %s\n", result.FloatString("¥", ""))
 
-    // 除法
+    // 除法（除数按其最短十进制表示精确运算，商不足一厘的部分向零截断）
     result = money1.Divide(2) // 除以2
     fmt.Printf("除法结果: %s\n", result.FloatString("¥", ""))
 
